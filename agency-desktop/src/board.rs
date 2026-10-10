@@ -60,6 +60,9 @@ pub enum BoardAction {
     AddChecklistItem { ticket: i64, text: String },
     UpdateChecklistItem(ChecklistItem),
     DeleteChecklistItem(i64),
+    /// Places the item at `index` among the ticket's other checklist items.
+    MoveChecklistItem { id: i64, index: usize },
+    RemoveLink(i64),
     AddComment { ticket: i64, body: String },
     UpdateComment { id: i64, body: String },
     DeleteComment(i64),
@@ -296,6 +299,8 @@ impl BoardView {
             }
             BoardAction::UpdateChecklistItem(item) => db.update_checklist_item(&item)?,
             BoardAction::DeleteChecklistItem(id) => db.delete_checklist_item(id)?,
+            BoardAction::MoveChecklistItem { id, index } => db.move_checklist_item(id, index)?,
+            BoardAction::RemoveLink(id) => db.remove_link(id)?,
             BoardAction::AddComment { ticket, body } => {
                 db.add_comment(ticket, &body)?;
             }
@@ -1214,6 +1219,28 @@ mod tests {
                 assert!(acts.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn checklist_items_reorder_and_links_unlink() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut view = BoardView::open(&mut db, &Project::new("Demo".into())).unwrap();
+        let col = view.data.columns[0].id;
+        view.apply(&mut db, BoardAction::CreateTicket { column: col, title: "t".into() }).unwrap();
+        let t = view.data.tickets[0].id;
+        for text in ["a", "b", "c"] {
+            view.apply(&mut db, BoardAction::AddChecklistItem { ticket: t, text: text.into() }).unwrap();
+        }
+        let items = |db: &Db| -> Vec<String> { db.ticket_detail(t).unwrap().checklist.into_iter().map(|i| i.text).collect() };
+        let c = db.ticket_detail(t).unwrap().checklist[2].id;
+        // As the panel does for dropping "c" above "a": index 0 among the others.
+        view.apply(&mut db, BoardAction::MoveChecklistItem { id: c, index: 0 }).unwrap();
+        assert_eq!(items(&db), ["c", "a", "b"]);
+
+        db.add_link(t, Path::new("C:/repo"), LinkKind::Branch, "AD-1-t").unwrap();
+        let link = db.ticket_detail(t).unwrap().links[0].id;
+        view.apply(&mut db, BoardAction::RemoveLink(link)).unwrap();
+        assert!(db.ticket_detail(t).unwrap().links.is_empty());
     }
 
     #[test]

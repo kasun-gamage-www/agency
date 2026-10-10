@@ -5,8 +5,6 @@
 //! Callers keep a board in memory and write each change through here, so nothing in
 //! this module should be called once per frame.
 
-// A few helpers (checklist reordering, removing a link) have no UI yet.
-#![allow(dead_code)]
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, Row, ToSql};
@@ -171,6 +169,8 @@ macro_rules! sql_enum {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name { $($variant),+ }
 
+        // Not every enum uses every helper (activity kinds are never listed in the UI).
+        #[allow(dead_code)]
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$variant),+];
 
@@ -374,6 +374,7 @@ impl Db {
         Self::init(Connection::open(&file)?)
     }
 
+    #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }

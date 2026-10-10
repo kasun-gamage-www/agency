@@ -8,7 +8,7 @@ use crate::board::{
 };
 use crate::db::{self, BoardData, ChecklistItem, LinkKind, Priority, Ticket, TicketDetail, TicketKind, PALETTE};
 use chrono::{DateTime, Local, NaiveDate};
-use eframe::egui::{self, RichText, TextStyle};
+use eframe::egui::{self, CursorIcon, Id, RichText, Stroke, TextStyle};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::path::{Path, PathBuf};
 
@@ -342,7 +342,12 @@ fn checklist(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
         ui.add(egui::ProgressBar::new(done as f32 / items.len() as f32).desired_height(6.0));
     }
     for item in items {
-        ui.horizontal(|ui| {
+        let row = ui.horizontal(|ui| {
+            let id = Id::new(("checklist_item", item.id));
+            ui.dnd_drag_source(id, ChecklistDrag(item.id), |ui| ui.weak("⠿"))
+                .response
+                .on_hover_cursor(CursorIcon::Grab)
+                .on_hover_text("Drag to reorder");
             let mut checked = item.done;
             let text = if item.done { RichText::new(&item.text).strikethrough().weak() } else { RichText::new(&item.text) };
             if ui.checkbox(&mut checked, text).changed() {
@@ -354,12 +359,41 @@ fn checklist(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
                 }
             });
         });
+        checklist_drop(ui, &row.response, items, item.id, acts);
     }
     let resp = ui.add(egui::TextEdit::singleline(&mut ed.new_item).hint_text("Add an item, then Enter").desired_width(f32::INFINITY));
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ed.new_item.trim().is_empty() {
         acts.push(BoardAction::AddChecklistItem { ticket: ed.ticket_id(), text: ed.new_item.trim().to_string() });
         ed.new_item.clear();
         resp.request_focus();
+    }
+}
+
+/// Drag payload for reordering checklist items.
+struct ChecklistDrag(i64);
+
+/// While an item is dragged over `row`, marks where it would land (above or below the
+/// row, by pointer position); on release, emits the move.
+fn checklist_drop(
+    ui: &egui::Ui,
+    row: &egui::Response,
+    items: &[ChecklistItem],
+    target: i64,
+    acts: &mut Vec<BoardAction>,
+) {
+    let Some(drag) = row.dnd_hover_payload::<ChecklistDrag>() else { return };
+    if drag.0 == target {
+        return;
+    }
+    let below = ui.ctx().pointer_interact_pos().is_some_and(|p| p.y > row.rect.center().y);
+    let y = if below { row.rect.bottom() } else { row.rect.top() };
+    ui.painter().hline(row.rect.x_range(), y, Stroke::new(2.0_f32, ui.visuals().selection.stroke.color));
+    if row.dnd_release_payload::<ChecklistDrag>().is_some() {
+        // `move_checklist_item` counts positions among the other items.
+        let others = items.iter().filter(|i| i.id != drag.0);
+        if let Some(pos) = others.into_iter().position(|i| i.id == target) {
+            acts.push(BoardAction::MoveChecklistItem { id: drag.0, index: pos + usize::from(below) });
+        }
     }
 }
 
@@ -477,6 +511,12 @@ fn development(ui: &mut egui::Ui, ed: &mut Editor, repos: &[PathBuf], acts: &mut
                 acts.push(BoardAction::OpenRef { repo: link.repo.clone(), kind: link.kind, target: link.target.clone() });
             }
             ui.weak(format!("in {}", repo_name(&link.repo)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hint = "Unlink. Sync git links it again while its name or message mentions this ticket's key.";
+                if ui.small_button("×").on_hover_text(hint).clicked() {
+                    acts.push(BoardAction::RemoveLink(link.id));
+                }
+            });
         });
     }
     ui.add_space(12.0);
