@@ -6,6 +6,7 @@ use crate::board::{
     kind_color, kind_icon, label_chip, priority_marker, quick_add, rgb, today, BoardAction, BoardView, RED,
 };
 use crate::db::{BoardData, Priority, Ticket, TicketKind};
+use crate::filter::Filter;
 use crate::ticket_panel::ago;
 use eframe::egui::{self, Color32, RichText, Sense};
 use egui_extras::{Column as Col, TableBuilder};
@@ -95,14 +96,15 @@ pub fn list_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardActi
     controls(ui, data, state);
     bulk_bar(ui, data, state, acts);
 
-    let rows = build_rows(data, state);
+    let rows = build_rows(data, state, &view.filter);
     let visible: Vec<i64> = rows.iter().filter_map(|r| if let Row::Ticket(t) = r { Some(t.id) } else { None }).collect();
     if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
         state.selected.extend(visible.iter().copied());
     }
     if rows.is_empty() {
         ui.add_space(24.0);
-        ui.vertical_centered(|ui| ui.weak("No tickets yet. Use \"New ticket\" to add one."));
+        let text = if view.filter.active() { "No tickets match the search and filters." } else { "No tickets yet. Use \"New ticket\" to add one." };
+        ui.vertical_centered(|ui| ui.weak(text));
         return;
     }
 
@@ -431,8 +433,9 @@ fn bulk_bar(ui: &mut egui::Ui, data: &BoardData, state: &mut ListState, acts: &m
 
 // ---------------------------------------------------------------- rows
 
-fn build_rows<'a>(data: &'a BoardData, state: &ListState) -> Vec<Row<'a>> {
-    let mut tickets: Vec<&Ticket> = data.tickets.iter().filter(|t| state.show_archived || !hidden(data, t)).collect();
+fn build_rows<'a>(data: &'a BoardData, state: &ListState, filter: &Filter) -> Vec<Row<'a>> {
+    let mut tickets: Vec<&Ticket> = data.tickets.iter().filter(|t| (state.show_archived || !hidden(data, t)) && filter.matches(data, t))
+        .collect();
     tickets.sort_by(|a, b| {
         let order = compare(data, state.sort, a, b);
         if state.descending { order.reverse() } else { order }
@@ -571,7 +574,7 @@ mod tests {
     #[test]
     fn groups_by_status_in_board_order_including_empty_columns() {
         let (_db, data) = sample();
-        let rows = build_rows(&data, &ListState::default());
+        let rows = build_rows(&data, &ListState::default(), &Filter::default());
         assert_eq!(
             shape(&rows),
             ["[To Do 2]", "a-todo", "c-todo", "[In Progress 1]", "b-doing", "[Review 0]", "[Done 0]"]
@@ -587,23 +590,23 @@ mod tests {
         data = db.load_board(data.board.id).unwrap();
 
         let mut state = ListState::default();
-        assert_eq!(shape(&build_rows(&data, &state)), ["[To Do 2]", "a-todo", "c-todo", "[Review 0]", "[Done 0]"]);
+        assert_eq!(shape(&build_rows(&data, &state, &Filter::default())), ["[To Do 2]", "a-todo", "c-todo", "[Review 0]", "[Done 0]"]);
         state.show_archived = true;
-        assert!(shape(&build_rows(&data, &state)).contains(&"[In Progress (archived) 1]".to_string()));
+        assert!(shape(&build_rows(&data, &state, &Filter::default())).contains(&"[In Progress (archived) 1]".to_string()));
     }
 
     #[test]
     fn sorting_grouping_and_collapsing() {
         let (_db, data) = sample();
         let mut state = ListState { group: GroupBy::None, sort: SortBy::Priority, descending: true, ..Default::default() };
-        assert_eq!(shape(&build_rows(&data, &state)), ["c-todo", "b-doing", "a-todo"]);
+        assert_eq!(shape(&build_rows(&data, &state, &Filter::default())), ["c-todo", "b-doing", "a-todo"]);
 
         state.sort = SortBy::Assignee;
         state.descending = false;
-        assert_eq!(shape(&build_rows(&data, &state)), ["c-todo", "b-doing", "a-todo"]);
+        assert_eq!(shape(&build_rows(&data, &state, &Filter::default())), ["c-todo", "b-doing", "a-todo"]);
 
         state.group = GroupBy::Assignee;
         state.collapsed_groups.insert("azoe".into());
-        assert_eq!(shape(&build_rows(&data, &state)), ["[amy 1]", "c-todo", "[zoe 1]", "[Unassigned 1]", "a-todo"]);
+        assert_eq!(shape(&build_rows(&data, &state, &Filter::default())), ["[amy 1]", "c-todo", "[zoe 1]", "[Unassigned 1]", "a-todo"]);
     }
 }

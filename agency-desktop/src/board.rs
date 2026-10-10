@@ -3,7 +3,10 @@
 //! app applies through `BoardView::apply` after the frame.
 
 use crate::columns::{self, ColumnsUi};
-use crate::db::{self, BoardData, ChecklistItem, Column, Db, Priority, Ticket, TicketDetail, TicketKind};
+use crate::db::{
+    self, BoardData, ChecklistItem, Column, Db, Label, LinkKind, Priority, Ticket, TicketDetail, TicketKind,
+};
+use crate::filter::{self, Filter};
 use crate::store::Project;
 use crate::ticket_list::{self, ListState};
 use crate::ticket_panel::{self, Editor};
@@ -12,6 +15,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, UiBuilder,
 };
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 const COLUMN_WIDTH: f32 = 272.0;
 const COLLAPSED_WIDTH: f32 = 40.0;
@@ -34,6 +38,17 @@ pub enum BoardAction {
     /// Deletes a column, first moving its tickets to `move_to`.
     DeleteColumn { column: i64, move_to: Option<i64> },
     SetKeyPrefix(String),
+    /// Runs a full-text search; an empty query clears it.
+    Search(String),
+    UpdateLabel(Label),
+    DeleteLabel(i64),
+    // Handled by the app, which owns the project's repositories and runs git:
+    /// Scan the project's repositories for branches and commits that mention ticket keys.
+    ScanGit,
+    /// Create and check out a branch for the ticket, and link it.
+    CreateBranch { ticket: i64, repo: PathBuf, name: String },
+    /// Show a linked branch or commit in its repository.
+    OpenRef { repo: PathBuf, kind: LinkKind, target: String },
     /// Saves the editable fields (title, description, type, priority, assignee,
     /// estimate, due date, archived).
     UpdateTicket(Ticket),
@@ -81,6 +96,15 @@ impl Undo {
     }
 }
 
+/// A branch or commit found in one of the project's repositories. `text` (the branch
+/// name or commit subject) is searched for ticket keys.
+pub struct GitRef {
+    pub repo: PathBuf,
+    pub kind: LinkKind,
+    pub target: String,
+    pub text: String,
+}
+
 /// Drag payloads; kept distinct so a card can't be dropped between columns and vice versa.
 struct TicketDrag(i64);
 struct ColumnDrag(i64);
@@ -103,6 +127,11 @@ pub struct BoardView {
     mode: ViewMode,
     pub(crate) list: ListState,
     columns_ui: ColumnsUi,
+    pub(crate) filter: Filter,
+    /// The project's repositories, offered when creating a branch for a ticket.
+    pub repos: Vec<PathBuf>,
+    /// Short status line shown in the toolbar, e.g. the result of a git sync.
+    pub notice: Option<String>,
 }
 
 impl BoardView {
@@ -119,12 +148,16 @@ impl BoardView {
             mode: ViewMode::Board,
             list: ListState::default(),
             columns_ui: ColumnsUi::default(),
+            filter: Filter::default(),
+            repos: project.repos.clone(),
+            notice: None,
         })
     }
 
     /// Re-reads the board and the open ticket, closing the panel if the ticket is gone.
     pub fn reload(&mut self, db: &Db) -> db::Result<()> {
         self.data = db.load_board(self.data.board.id)?;
+        self.run_search(db)?;
         if let Some(editor) = self.editor.as_mut() {
             if self.data.tickets.iter().any(|t| t.id == editor.ticket_id()) {
                 editor.refresh(db.ticket_detail(editor.ticket_id())?);
@@ -199,6 +232,11 @@ impl BoardView {
                 self.collapsed.remove(&column);
             }
             BoardAction::SetKeyPrefix(prefix) => db.set_key_prefix(self.data.board.id, &prefix)?,
+            // `reload` (run after every action) refreshes the hits.
+            BoardAction::Search(query) => self.filter.query = query,
+            BoardAction::UpdateLabel(label) => db.update_label(&label)?,
+            BoardAction::DeleteLabel(id) => db.delete_label(id)?,
+            BoardAction::ScanGit | BoardAction::CreateBranch { .. } | BoardAction::OpenRef { .. } => {}
             BoardAction::UpdateTicket(ticket) => {
                 if let Some(previous) = self.ticket(ticket.id).cloned() {
                     if !db::describe_changes(&previous, &ticket).is_empty() {
@@ -273,6 +311,38 @@ impl BoardView {
         self.undo.push(undo);
     }
 
+    fn run_search(&mut self, db: &Db) -> db::Result<()> {
+        self.filter.hits = if self.filter.query.trim().is_empty() {
+            None
+        } else {
+            Some(db.search(self.data.board.id, &self.filter.query)?.into_iter().collect())
+        };
+        Ok(())
+    }
+
+    /// Links each ticket to the branches and commits whose text mentions its key.
+    /// Returns how many new links were made.
+    pub fn link_git_refs(&mut self, db: &mut Db, refs: &[GitRef]) -> db::Result<usize> {
+        let mut added = 0;
+        for r in refs {
+            for number in ticket_numbers(&r.text, &self.data.board.key_prefix) {
+                if let Some(t) = self.data.tickets.iter().find(|t| t.number == number) {
+                    added += usize::from(db.add_link(t.id, &r.repo, r.kind, &r.target)?);
+                }
+            }
+        }
+        if added > 0 {
+            self.reload(db)?;
+        }
+        Ok(added)
+    }
+
+    /// Records a branch just created for a ticket.
+    pub fn link_branch(&mut self, db: &mut Db, ticket: i64, repo: &Path, name: &str) -> db::Result<()> {
+        db.add_link(ticket, repo, LinkKind::Branch, name)?;
+        self.reload(db)
+    }
+
     /// False for archived columns, whose tickets are hidden with them.
     pub(crate) fn column_visible(&self, id: i64) -> bool {
         self.data.columns.iter().any(|c| c.id == id && !c.archived)
@@ -330,7 +400,7 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
             .resizable(true)
             .default_width(440.0)
             .min_width(320.0)
-            .show_inside(ui, |ui| ticket_panel::panel_ui(ui, editor, &view.data, acts));
+            .show_inside(ui, |ui| ticket_panel::panel_ui(ui, editor, &view.data, &view.repos, acts));
     }
     columns::windows(ui.ctx(), &mut view.columns_ui, &view.data, acts);
 
@@ -358,7 +428,14 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
 }
 
 fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
-    let open_tickets = view.data.tickets.iter().filter(|t| !t.archived && view.column_visible(t.column_id)).count();
+    let open: Vec<&Ticket> =
+        view.data.tickets.iter().filter(|t| !t.archived && view.column_visible(t.column_id)).collect();
+    let shown = open.iter().filter(|t| view.filter.matches(&view.data, t)).count();
+    let count_text = if view.filter.active() {
+        format!("{shown} of {} tickets", open.len())
+    } else {
+        format!("{} tickets", open.len())
+    };
     let archived: Vec<&Ticket> = view.data.tickets.iter().filter(|t| t.archived).collect();
     ui.horizontal(|ui| {
         ui.selectable_value(&mut view.mode, ViewMode::Board, "▦ Board");
@@ -378,11 +455,23 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
         if ui.button("Refresh").clicked() {
             acts.push(BoardAction::Reload);
         }
-        if ui.button("⚙ Settings").on_hover_text("Columns, WIP limits and ticket keys").clicked() {
+        if ui.button("⚙ Settings").on_hover_text("Columns, labels, WIP limits and ticket keys").clicked() {
             view.columns_ui.open_settings();
         }
+        let sync = ui.add_enabled(!view.repos.is_empty(), egui::Button::new("⎇ Sync git"));
+        let sync = sync.on_hover_text(format!(
+            "Link tickets to branches and commits that mention their key, e.g. {}-12",
+            view.data.board.key_prefix
+        ));
+        if sync.on_disabled_hover_text("This project has no repositories").clicked() {
+            acts.push(BoardAction::ScanGit);
+        }
         ui.separator();
-        ui.weak(format!("{open_tickets} tickets"));
+        filter::search_box(ui, &mut view.filter, acts);
+        ui.weak(count_text);
+        if let Some(notice) = &view.notice {
+            ui.weak(format!("· {notice}"));
+        }
         if !archived.is_empty() {
             ui.menu_button(format!("Archived ({})", archived.len()), |ui| {
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -396,6 +485,7 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
             });
         }
     });
+    filter::chips(ui, &mut view.filter, &view.data, acts);
 }
 
 /// Draws one column and handles ticket drops onto it. Returns the column's rect.
@@ -406,12 +496,16 @@ fn column_ui(
     height: f32,
     acts: &mut Vec<BoardAction>,
 ) -> Rect {
+    let in_column: Vec<&Ticket> =
+        view.data.tickets.iter().filter(|t| t.column_id == column.id && !t.archived).collect();
+    // The WIP count ignores filters: the limit is about the work, not the view.
+    let count = in_column.len();
     // Cloned so the closures below can borrow `view` mutably for quick-add and collapse.
     let tickets: Vec<Ticket> =
-        view.data.tickets.iter().filter(|t| t.column_id == column.id && !t.archived).cloned().collect();
+        in_column.into_iter().filter(|t| view.filter.matches(&view.data, t)).cloned().collect();
+    let filtered_out = count - tickets.len();
     let menu = columns_for_menu(&view.data);
     let selected = view.editor.as_ref().map(Editor::ticket_id);
-    let count = tickets.len();
     let over_limit = column.wip_limit.is_some_and(|n| count > n as usize);
     let collapsed = view.collapsed.contains(&column.id);
     let dragging_column = ui.ctx().is_being_dragged(Id::new(("column", column.id)));
@@ -458,7 +552,9 @@ fn column_ui(
                             let rect = ticket_card(ui, &view.data, &menu, ticket, column.is_done, selected, acts);
                             card_rects.push((ticket.id, rect));
                         }
-                        if tickets.is_empty() {
+                        if filtered_out > 0 {
+                            ui.vertical_centered(|ui| ui.weak(format!("{filtered_out} hidden by filters")));
+                        } else if tickets.is_empty() {
                             ui.add_space(8.0);
                             ui.vertical_centered(|ui| ui.weak("No tickets"));
                         }
@@ -831,6 +927,48 @@ pub(crate) fn priority_marker(p: Priority) -> (&'static str, Color32) {
     }
 }
 
+/// Ticket numbers mentioned in `text` as `PREFIX-123` or `PREFIX_123`, ignoring case,
+/// where the prefix doesn't continue an earlier word: `feature/AD-12-login` → [12].
+pub(crate) fn ticket_numbers(text: &str, prefix: &str) -> Vec<i64> {
+    let lower = text.to_ascii_lowercase();
+    let prefix = prefix.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(&prefix).map(|p| p + from) {
+        from = pos + prefix.len();
+        let starts_word = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let separated = matches!(bytes.get(from), Some(b'-' | b'_'));
+        if !starts_word || !separated {
+            continue;
+        }
+        let digits: String = lower[from + 1..].chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(n) = digits.parse::<i64>() {
+            if !found.contains(&n) {
+                found.push(n);
+            }
+        }
+    }
+    found
+}
+
+/// A branch name for a ticket: its key and a slug of the title, e.g. `AD-12-fix-login-redirect`.
+pub(crate) fn branch_name(ticket: &Ticket) -> String {
+    let mut slug = String::new();
+    for c in ticket.title.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() { ticket.key.clone() } else { format!("{}-{slug}", ticket.key) }
+}
+
 /// Today's local date as `YYYY-MM-DD`, the format due dates are stored in.
 pub(crate) fn today() -> String {
     chrono::Local::now().date_naive().format("%Y-%m-%d").to_string()
@@ -867,6 +1005,51 @@ mod tests {
         let done = view.data.columns[3].id;
         view.apply(&mut db, BoardAction::MoveColumn { column: done, before: Some(todo) }).unwrap();
         assert_eq!(view.data.columns[0].name, "Done");
+    }
+
+    #[test]
+    fn finds_ticket_keys_in_branch_names_and_commit_subjects() {
+        assert_eq!(ticket_numbers("feature/AD-12-login", "AD"), [12]);
+        assert_eq!(ticket_numbers("ad_7: fix, closes AD-12 and AD-7", "AD"), [7, 12]);
+        assert_eq!(ticket_numbers("BAD-12 HEAD-3 AD12 AD- AD-x", "AD"), Vec::<i64>::new());
+        assert_eq!(ticket_numbers("[WEB-4] tweak", "web"), [4]);
+    }
+
+    #[test]
+    fn branch_names_are_key_plus_slug() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut view = BoardView::open(&mut db, &Project::new("Agency Desktop".into())).unwrap();
+        let col = view.data.columns[0].id;
+        view.apply(&mut db, BoardAction::CreateTicket { column: col, title: "Fix login: redirect (again)!".into() }).unwrap();
+        view.apply(&mut db, BoardAction::CreateTicket { column: col, title: "???".into() }).unwrap();
+        assert_eq!(branch_name(&view.data.tickets[0]), "AD-1-fix-login-redirect-again");
+        assert_eq!(branch_name(&view.data.tickets[1]), "AD-2");
+    }
+
+    #[test]
+    fn git_refs_link_once_and_search_follows_edits() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut view = BoardView::open(&mut db, &Project::new("Agency Desktop".into())).unwrap();
+        let col = view.data.columns[0].id;
+        view.apply(&mut db, BoardAction::CreateTicket { column: col, title: "Login page".into() }).unwrap();
+        let t = view.data.tickets[0].clone();
+        let repo = PathBuf::from("C:/repo");
+        let refs = [
+            GitRef { repo: repo.clone(), kind: LinkKind::Branch, target: "AD-1-login".into(), text: "AD-1-login".into() },
+            GitRef { repo: repo.clone(), kind: LinkKind::Commit, target: "abc123".into(), text: "AD-1: add form".into() },
+            GitRef { repo: repo.clone(), kind: LinkKind::Commit, target: "def456".into(), text: "AD-99: unknown".into() },
+            GitRef { repo, kind: LinkKind::Commit, target: "fff000".into(), text: "unrelated".into() },
+        ];
+        assert_eq!(view.link_git_refs(&mut db, &refs).unwrap(), 2);
+        assert_eq!(view.link_git_refs(&mut db, &refs).unwrap(), 0);
+        assert_eq!(db.ticket_detail(t.id).unwrap().links.len(), 2);
+
+        view.apply(&mut db, BoardAction::Search("logi".into())).unwrap();
+        assert_eq!(view.filter.hits, Some(HashSet::from([t.id])));
+        view.apply(&mut db, BoardAction::UpdateTicket(Ticket { title: "Signup page".into(), ..t })).unwrap();
+        assert_eq!(view.filter.hits, Some(HashSet::new()));
+        view.apply(&mut db, BoardAction::Search(String::new())).unwrap();
+        assert_eq!(view.filter.hits, None);
     }
 
     #[test]

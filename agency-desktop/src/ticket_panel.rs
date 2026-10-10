@@ -3,12 +3,14 @@
 //! it only emits `BoardAction`s.
 
 use crate::board::{
-    confirm_delete, kind_color, kind_icon, label_chip, priority_marker, rgb, today, BoardAction, RED, YELLOW,
+    branch_name, confirm_delete, kind_color, kind_icon, label_chip, priority_marker, rgb, today, BoardAction, RED,
+    YELLOW,
 };
-use crate::db::{self, BoardData, ChecklistItem, Priority, Ticket, TicketDetail, TicketKind, PALETTE};
+use crate::db::{self, BoardData, ChecklistItem, LinkKind, Priority, Ticket, TicketDetail, TicketKind, PALETTE};
 use chrono::{DateTime, Local, NaiveDate};
 use eframe::egui::{self, RichText, TextStyle};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use std::path::{Path, PathBuf};
 
 const DATE_FORMAT: &str = "%Y-%m-%d";
 
@@ -24,6 +26,8 @@ pub struct Editor {
     new_comment: String,
     editing_comment: Option<(i64, String)>,
     new_label: String,
+    /// The open "Create branch" form: index into the project's repos, and the name.
+    branch: Option<(usize, String)>,
     markdown: CommonMarkCache,
 }
 
@@ -38,6 +42,7 @@ impl Editor {
             new_comment: String::new(),
             editing_comment: None,
             new_label: String::new(),
+            branch: None,
             markdown: CommonMarkCache::default(),
         };
         editor.estimate = format_estimate(editor.draft.estimate);
@@ -63,7 +68,7 @@ impl Editor {
     }
 }
 
-pub fn panel_ui(ui: &mut egui::Ui, ed: &mut Editor, data: &BoardData, acts: &mut Vec<BoardAction>) {
+pub fn panel_ui(ui: &mut egui::Ui, ed: &mut Editor, data: &BoardData, repos: &[PathBuf], acts: &mut Vec<BoardAction>) {
     header(ui, ed, acts);
     ui.add_space(4.0);
     title(ui, ed, acts);
@@ -84,7 +89,7 @@ pub fn panel_ui(ui: &mut egui::Ui, ed: &mut Editor, data: &BoardData, acts: &mut
         ui.add_space(12.0);
         comments(ui, ed, acts);
         ui.add_space(12.0);
-        links(ui, ed);
+        development(ui, ed, repos, acts);
         activity(ui, ed);
         ui.add_space(12.0);
     });
@@ -412,20 +417,73 @@ fn comments(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
     }
 }
 
-fn links(ui: &mut egui::Ui, ed: &Editor) {
-    if ed.detail.links.is_empty() {
+/// Linked branches and commits (click to open in the repository view), and the
+/// "Create branch" form.
+fn development(ui: &mut egui::Ui, ed: &mut Editor, repos: &[PathBuf], acts: &mut Vec<BoardAction>) {
+    if ed.detail.links.is_empty() && repos.is_empty() {
         return;
     }
-    ui.strong("Linked");
+    ui.horizontal(|ui| {
+        ui.strong("Development");
+        if ed.branch.is_none() && !repos.is_empty() && ui.small_button("⎇ Create branch…").clicked() {
+            ed.branch = Some((0, branch_name(&ed.detail.ticket)));
+        }
+    });
+    let (mut create, mut cancel) = (false, false);
+    if let Some((repo, name)) = ed.branch.as_mut() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            if repos.len() > 1 {
+                egui::ComboBox::from_id_salt("branch_repo")
+                    .selected_text(repo_name(&repos[(*repo).min(repos.len() - 1)]))
+                    .show_ui(ui, |ui| {
+                        for (i, r) in repos.iter().enumerate() {
+                            ui.selectable_value(repo, i, repo_name(r));
+                        }
+                    });
+            } else {
+                ui.weak(format!("In {}", repo_name(&repos[0])));
+            }
+            ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).font(TextStyle::Monospace));
+            ui.horizontal(|ui| {
+                let valid = !name.trim().is_empty() && !name.contains(char::is_whitespace);
+                create = ui.add_enabled(valid, egui::Button::new("Create and check out")).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+    }
+    if create {
+        if let Some((repo, name)) = ed.branch.take() {
+            let repo = repos[repo.min(repos.len() - 1)].clone();
+            acts.push(BoardAction::CreateBranch { ticket: ed.ticket_id(), repo, name: name.trim().to_string() });
+        }
+    }
+    if cancel {
+        ed.branch = None;
+    }
+
     for link in &ed.detail.links {
-        let repo = link.repo.file_name().map_or_else(|| link.repo.display().to_string(), |n| n.to_string_lossy().into());
         ui.horizontal(|ui| {
-            ui.weak(link.kind.label());
-            ui.monospace(&link.target);
-            ui.weak(format!("in {repo}"));
+            let icon = match link.kind {
+                LinkKind::Branch => "⎇",
+                LinkKind::Commit => "●",
+            };
+            ui.weak(icon).on_hover_text(link.kind.label());
+            let shown = match link.kind {
+                LinkKind::Commit => link.target.chars().take(8).collect(),
+                LinkKind::Branch => link.target.clone(),
+            };
+            let open = ui.link(RichText::new(shown).monospace()).on_hover_text("Open in the repository view");
+            if open.clicked() {
+                acts.push(BoardAction::OpenRef { repo: link.repo.clone(), kind: link.kind, target: link.target.clone() });
+            }
+            ui.weak(format!("in {}", repo_name(&link.repo)));
         });
     }
     ui.add_space(12.0);
+}
+
+fn repo_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into())
 }
 
 fn activity(ui: &mut egui::Ui, ed: &Editor) {

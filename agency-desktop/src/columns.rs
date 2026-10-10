@@ -1,9 +1,9 @@
 //! Customising a board's columns (its workflow states): add, rename, recolour, reorder,
 //! set WIP limits and the done flag, archive, and delete with a choice of where the
-//! tickets go. Also the board's ticket-key prefix. Emits `BoardAction`s only.
+//! tickets go. Also the board's ticket-key prefix and its labels. Emits `BoardAction`s only.
 
 use crate::board::{rgb, BoardAction};
-use crate::db::{BoardData, Column, PALETTE};
+use crate::db::{BoardData, Column, Label, PALETTE};
 use eframe::egui::{self, Id, RichText, TextEdit};
 use std::collections::HashMap;
 
@@ -24,6 +24,8 @@ struct Settings {
     prefix: String,
     names: HashMap<i64, String>,
     new_column: String,
+    label_names: HashMap<i64, String>,
+    new_label: String,
 }
 
 impl ColumnsUi {
@@ -271,6 +273,8 @@ fn settings_window(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData,
                     settings.new_column.clear();
                 }
             });
+            ui.add_space(10.0);
+            labels_section(ui, settings, data, acts);
         });
     if let Some(id) = delete {
         state.deleting = Some((id, None));
@@ -278,6 +282,52 @@ fn settings_window(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData,
     if !open {
         state.settings = None;
     }
+}
+
+fn labels_section(ui: &mut egui::Ui, settings: &mut Settings, data: &BoardData, acts: &mut Vec<BoardAction>) {
+    ui.strong("Labels");
+    if data.labels.is_empty() {
+        ui.weak("No labels yet. Add one here or from a ticket.");
+    }
+    egui::Grid::new("board_labels_grid").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+        for label in &data.labels {
+            ui.menu_button(RichText::new("■").size(18.0).color(rgb(label.color)), |ui| {
+                if let Some(color) = swatches(ui, label.color) {
+                    acts.push(BoardAction::UpdateLabel(Label { color, ..label.clone() }));
+                    ui.close_menu();
+                }
+            });
+            let id = Id::new(("label_name", label.id));
+            let name = settings.label_names.entry(label.id).or_default();
+            if !ui.memory(|m| m.has_focus(id)) {
+                *name = label.name.clone();
+            }
+            let resp = ui.add(TextEdit::singleline(name).id(id).desired_width(160.0));
+            if resp.lost_focus() && !name.trim().is_empty() && name.trim() != label.name {
+                acts.push(BoardAction::UpdateLabel(Label { name: name.trim().to_string(), ..label.clone() }));
+            }
+            let used = data.tickets.iter().filter(|t| t.label_ids.contains(&label.id)).count();
+            ui.weak(format!("{used} ticket(s)"));
+            if ui.small_button("🗑").on_hover_text("Delete label").clicked() {
+                acts.push(BoardAction::Confirm {
+                    title: "Delete label".into(),
+                    message: format!("Delete the label \"{}\"? It is removed from {used} ticket(s).", label.name),
+                    then: Box::new(BoardAction::DeleteLabel(label.id)),
+                });
+            }
+            ui.end_row();
+        }
+    });
+    ui.horizontal(|ui| {
+        let resp = ui.add(TextEdit::singleline(&mut settings.new_label).hint_text("New label").desired_width(160.0));
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let name = settings.new_label.trim().to_string();
+        if (ui.add_enabled(!name.is_empty(), egui::Button::new("Add label")).clicked() || enter) && !name.is_empty() {
+            let color = PALETTE[data.labels.len() % PALETTE.len()];
+            acts.push(BoardAction::CreateLabel { name, color, ticket: None });
+            settings.new_label.clear();
+        }
+    });
 }
 
 fn delete_dialog(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData, acts: &mut Vec<BoardAction>) {

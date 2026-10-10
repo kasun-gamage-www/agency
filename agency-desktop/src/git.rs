@@ -190,6 +190,21 @@ pub fn log(repo: &Path, all_branches: bool, limit: usize) -> Result<Vec<LogLine>
         .collect())
 }
 
+/// `(full hash, subject)` of the newest `limit` commits on any branch.
+pub fn recent_commits(repo: &Path, limit: usize) -> Result<Vec<(String, String)>, String> {
+    let limit = format!("-n{limit}");
+    let out = match run(repo, &["log", "--all", "--pretty=format:%H%x1f%s", &limit]) {
+        Ok(out) => out,
+        Err(e) if e.contains("does not have any commits") => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(out
+        .lines()
+        .filter_map(|line| line.split_once(FIELD))
+        .map(|(hash, subject)| (hash.to_string(), subject.to_string()))
+        .collect())
+}
+
 pub fn show(repo: &Path, hash: &str) -> Result<Vec<String>, String> {
     run(repo, &["show", "--stat", "--patch", "--format=fuller", hash]).map(|s| to_lines(&s))
 }

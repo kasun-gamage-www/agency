@@ -4,6 +4,7 @@ mod app;
 mod board;
 mod columns;
 mod db;
+mod filter;
 mod git;
 mod store;
 mod terminal;

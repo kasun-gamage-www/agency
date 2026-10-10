@@ -5,8 +5,7 @@
 //! Callers keep a board in memory and write each change through here, so nothing in
 //! this module should be called once per frame.
 
-// Search, label editing, checklist reordering and git links are used by the board UI in
-// later phases; remove this once they are wired up.
+// A few helpers (checklist reordering, removing a link) have no UI yet.
 #![allow(dead_code)]
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
@@ -930,8 +929,9 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Links a branch or commit in `repo` to the ticket. Linking the same ref twice is a no-op.
-    pub fn add_link(&mut self, ticket_id: i64, repo: &Path, kind: LinkKind, target: &str) -> Result<()> {
+    /// Links a branch or commit in `repo` to the ticket. Linking the same ref twice is a
+    /// no-op; returns whether a new link was added.
+    pub fn add_link(&mut self, ticket_id: i64, repo: &Path, kind: LinkKind, target: &str) -> Result<bool> {
         let target = required(target, "link target")?;
         let tx = self.conn.transaction()?;
         let added = tx.execute(
@@ -942,7 +942,7 @@ impl Db {
             log(&tx, ticket_id, ActivityKind::Linked, &format!("{} {target}", kind.label()))?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(added > 0)
     }
 
     pub fn remove_link(&mut self, id: i64) -> Result<()> {

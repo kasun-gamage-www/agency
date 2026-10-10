@@ -1,8 +1,8 @@
 //! The egui front end. Rendering code never mutates the workspace directly:
 //! it emits `Action`s, which are applied after the frame is laid out.
 
-use crate::board::{self, BoardAction, BoardView};
-use crate::db::Db;
+use crate::board::{self, BoardAction, BoardView, GitRef};
+use crate::db::{Db, LinkKind};
 use crate::git::{self, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
@@ -110,6 +110,8 @@ enum Action {
 enum TaskMsg {
     Op { repo: PathBuf, label: String, result: Result<String, String> },
     Summary { repo: PathBuf, result: Result<RepoStatus, String> },
+    /// Branches and commits found in a project's repositories, for linking to tickets.
+    BoardRefs { project_id: String, refs: Vec<GitRef> },
 }
 
 struct LogEntry {
@@ -396,6 +398,15 @@ impl AgencyApp {
                     self.loading.remove(&repo);
                     self.summaries.insert(repo, result);
                 }
+                TaskMsg::BoardRefs { project_id, refs } => {
+                    let Some(db) = self.db.as_mut() else { continue };
+                    let Some(view) = self.board_view.as_mut().filter(|v| v.project_id == project_id) else { continue };
+                    match view.link_git_refs(db, &refs) {
+                        Ok(0) => view.notice = Some("Git: no new links".into()),
+                        Ok(n) => view.notice = Some(format!("Git: {n} new link(s)")),
+                        Err(e) => self.report_error(format!("Could not link git refs: {e}")),
+                    }
+                }
                 TaskMsg::Op { repo, label, result } => {
                     if let Some(n) = self.running.get_mut(&repo) {
                         *n = n.saturating_sub(1);
@@ -442,12 +453,19 @@ impl AgencyApp {
     /// columns when it is already the open board.
     fn open_board(&mut self, i: usize) {
         let (Some(db), Some(project)) = (self.db.as_mut(), self.store.projects.get(i)) else { return };
+        let reopened = self.board_view.as_ref().is_some_and(|v| v.project_id == project.id);
         let result = match self.board_view.as_mut() {
-            Some(view) if view.project_id == project.id => view.reload(db),
+            Some(view) if reopened => view.reload(db),
             _ => BoardView::open(db, project).map(|view| self.board_view = Some(view)),
         };
-        if let Err(e) = result {
-            self.report_error(format!("Could not load the board: {e}"));
+        if let Some(view) = self.board_view.as_mut() {
+            view.repos = project.repos.clone();
+        }
+        match result {
+            Err(e) => self.report_error(format!("Could not load the board: {e}")),
+            // Pick up branches and commits made since the board was last open.
+            Ok(()) if !reopened => self.scan_board_refs(),
+            Ok(()) => {}
         }
     }
 
@@ -455,6 +473,64 @@ impl AgencyApp {
         let (Some(db), Some(view)) = (self.db.as_mut(), self.board_view.as_mut()) else { return };
         if let Err(e) = view.apply(db, action) {
             self.report_error(e.to_string());
+        }
+    }
+
+    /// Lists branches and recent commits in the open board's repositories on a background
+    /// thread; `poll_tasks` links the ones that mention ticket keys.
+    fn scan_board_refs(&mut self) {
+        let Some(view) = self.board_view.as_ref() else { return };
+        let (project_id, repos) = (view.project_id.clone(), view.repos.clone());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut refs = Vec::new();
+            for repo in repos {
+                for b in git::branches(&repo).unwrap_or_default() {
+                    // Local and remote copies of a branch share one link: "origin/AD-1-x" → "AD-1-x".
+                    let name = match b.name.split_once('/') {
+                        Some((_, short)) if b.is_remote => short.to_string(),
+                        _ => b.name.clone(),
+                    };
+                    refs.push(GitRef { repo: repo.clone(), kind: LinkKind::Branch, target: name.clone(), text: name });
+                }
+                for (hash, subject) in git::recent_commits(&repo, 500).unwrap_or_default() {
+                    refs.push(GitRef { repo: repo.clone(), kind: LinkKind::Commit, target: hash, text: subject });
+                }
+            }
+            let _ = tx.send(TaskMsg::BoardRefs { project_id, refs });
+            ctx.request_repaint();
+        });
+    }
+
+    fn create_ticket_branch(&mut self, ticket: i64, repo: PathBuf, name: String) {
+        let result = git::create_branch(&repo, &name);
+        let created = result.is_ok();
+        self.record(&repo, &format!("Create branch {name}"), result);
+        if created {
+            if let (Some(db), Some(view)) = (self.db.as_mut(), self.board_view.as_mut()) {
+                if let Err(e) = view.link_branch(db, ticket, &repo, &name) {
+                    self.report_error(format!("The branch was created but could not be linked: {e}"));
+                }
+            }
+            self.after_change(&repo);
+        }
+    }
+
+    /// Shows a linked branch or commit in its repository's view.
+    fn open_ref(&mut self, repo: PathBuf, kind: LinkKind, target: String) {
+        if !self.store.repos.contains(&repo) {
+            self.report_error(format!("{} is no longer in the workspace.", repo.display()));
+            return;
+        }
+        self.select(Selection::Repo(repo));
+        if let Some(view) = self.repo_view.as_mut() {
+            match kind {
+                LinkKind::Branch => view.tab = Tab::Branches,
+                LinkKind::Commit => {
+                    view.tab = Tab::History;
+                    view.select_commit(target);
+                }
+            }
         }
     }
 
@@ -605,6 +681,9 @@ impl AgencyApp {
             Action::Board(BoardAction::Confirm { title, message, then }) => {
                 self.confirm = Some((title, message, Action::Board(*then)));
             }
+            Action::Board(BoardAction::ScanGit) => self.scan_board_refs(),
+            Action::Board(BoardAction::CreateBranch { ticket, repo, name }) => self.create_ticket_branch(ticket, repo, name),
+            Action::Board(BoardAction::OpenRef { repo, kind, target }) => self.open_ref(repo, kind, target),
             Action::Board(action) => self.handle_board_action(action),
             other => self.handle_repo_action(other),
         }
