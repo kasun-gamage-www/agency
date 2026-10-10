@@ -5,7 +5,8 @@
 //! Callers keep a board in memory and write each change through here, so nothing in
 //! this module should be called once per frame.
 
-// The board UI that consumes most of this API lands in the next phase.
+// Column management, label editing, checklist reordering and git links are used by the
+// board UI in later phases; remove this once they are wired up.
 #![allow(dead_code)]
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
@@ -707,6 +708,61 @@ impl Db {
         Ok(())
     }
 
+    /// Re-creates a deleted ticket from a `ticket_detail` snapshot taken before deletion,
+    /// keeping its ids, key, checklist, comments, activity and links. Labels that have
+    /// since been deleted are dropped; if its column is gone it lands in the first column.
+    pub fn restore_ticket(&mut self, snapshot: &TicketDetail) -> Result<()> {
+        let t = &snapshot.ticket;
+        let tx = self.conn.transaction()?;
+        let column: i64 = tx.query_row(
+            "SELECT id FROM board_columns WHERE board_id = ?1 ORDER BY id = ?2 DESC, rank LIMIT 1",
+            params![t.board_id, t.column_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO tickets (id, board_id, column_id, number, title, description, kind, priority,
+                                  assignee, estimate, due_date, rank, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                t.id, t.board_id, column, t.number, t.title, t.description, t.kind, t.priority,
+                t.assignee, t.estimate, t.due_date, t.rank, t.archived, t.created_at, now()
+            ],
+        )?;
+        for label in &t.label_ids {
+            tx.execute(
+                "INSERT INTO ticket_labels (ticket_id, label_id) SELECT ?1, id FROM labels WHERE id = ?2",
+                [t.id, *label],
+            )?;
+        }
+        for c in &snapshot.checklist {
+            tx.execute(
+                "INSERT INTO checklist_items (id, ticket_id, text, done, rank) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![c.id, t.id, c.text, c.done, c.rank],
+            )?;
+        }
+        for c in &snapshot.comments {
+            tx.execute(
+                "INSERT INTO comments (id, ticket_id, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![c.id, t.id, c.body, c.created_at, c.updated_at],
+            )?;
+        }
+        for a in &snapshot.activity {
+            tx.execute(
+                "INSERT INTO activity (id, ticket_id, kind, detail, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![a.id, t.id, a.kind, a.detail, a.at],
+            )?;
+        }
+        for l in &snapshot.links {
+            tx.execute(
+                "INSERT INTO ticket_links (id, ticket_id, repo, kind, target) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![l.id, t.id, l.repo.to_string_lossy(), l.kind, l.target],
+            )?;
+        }
+        log(&tx, t.id, ActivityKind::Updated, "Restored after deletion")?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Full-text search over titles and descriptions, plus key lookups (`AD-42` or `42`).
     /// Returns matching ticket ids, best match first.
     pub fn search(&self, board_id: i64, query: &str) -> Result<Vec<i64>> {
@@ -977,8 +1033,9 @@ fn ticket_row(r: &Row<'_>) -> rusqlite::Result<Ticket> {
     })
 }
 
-/// Human-readable lines for the activity log, one per changed field.
-fn describe_changes(old: &Ticket, new: &Ticket) -> Vec<String> {
+/// Human-readable lines for the activity log, one per changed field. Empty when
+/// saving `new` over `old` would change nothing.
+pub fn describe_changes(old: &Ticket, new: &Ticket) -> Vec<String> {
     fn opt(v: &Option<impl ToString>) -> String {
         v.as_ref().map(ToString::to_string).unwrap_or_else(|| "none".into())
     }
@@ -1315,6 +1372,30 @@ mod tests {
         db.conn
             .execute("INSERT INTO tickets_fts(tickets_fts, rank) VALUES ('integrity-check', 1)", [])
             .unwrap();
+    }
+
+    #[test]
+    fn deleted_tickets_can_be_restored_from_a_snapshot() {
+        let mut db = Db::open_in_memory().unwrap();
+        let data = board(&mut db);
+        let t = db.create_ticket(data.columns[1].id, "Keep me").unwrap();
+        let label = db.create_label(data.board.id, "ui", PALETTE[1]).unwrap();
+        db.set_ticket_labels(t.id, &[label.id]).unwrap();
+        db.add_checklist_item(t.id, "step").unwrap();
+        db.add_comment(t.id, "note").unwrap();
+        let before = db.ticket_detail(t.id).unwrap();
+
+        db.delete_ticket(t.id).unwrap();
+        db.restore_ticket(&before).unwrap();
+
+        let after = db.ticket_detail(t.id).unwrap();
+        assert_eq!(after.ticket.key, before.ticket.key);
+        assert_eq!(after.ticket.column_id, before.ticket.column_id);
+        assert_eq!(after.ticket.label_ids, vec![label.id]);
+        assert_eq!(after.checklist, before.checklist);
+        assert_eq!(after.comments, before.comments);
+        assert_eq!(after.activity.len(), before.activity.len() + 1);
+        assert_eq!(db.search(data.board.id, "keep").unwrap(), vec![t.id]);
     }
 
     #[test]

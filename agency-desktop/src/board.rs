@@ -2,8 +2,9 @@
 //! of the UI, rendering never writes to the database; it emits `BoardAction`s, which the
 //! app applies through `BoardView::apply` after the frame.
 
-use crate::db::{self, BoardData, Column, Db, Priority, Ticket, TicketKind};
+use crate::db::{self, BoardData, ChecklistItem, Column, Db, Priority, Ticket, TicketDetail, TicketKind};
 use crate::store::Project;
+use crate::ticket_panel::{self, Editor};
 use eframe::egui::{
     self, emath::TSTransform, Color32, CornerRadius, CursorIcon, Id, LayerId, Margin, Order, Rect,
     RichText, Sense, Stroke, UiBuilder,
@@ -13,9 +14,10 @@ use std::collections::HashSet;
 const COLUMN_WIDTH: f32 = 272.0;
 const COLLAPSED_WIDTH: f32 = 40.0;
 const CARD_GAP: f32 = 6.0;
-const RED: Color32 = Color32::from_rgb(0xe0, 0x55, 0x55);
-const YELLOW: Color32 = Color32::from_rgb(0xd8, 0xa6, 0x2a);
-const DROP_LINE: Color32 = Color32::from_rgb(0x4e, 0x9a, 0xf1);
+const UNDO_LIMIT: usize = 50;
+pub(crate) const RED: Color32 = Color32::from_rgb(0xe0, 0x55, 0x55);
+pub(crate) const YELLOW: Color32 = Color32::from_rgb(0xd8, 0xa6, 0x2a);
+const ACCENT: Color32 = Color32::from_rgb(0x4e, 0x9a, 0xf1);
 
 #[derive(Clone, Debug)]
 pub enum BoardAction {
@@ -24,10 +26,46 @@ pub enum BoardAction {
     MoveTicket { ticket: i64, column: i64, before: Option<i64> },
     /// Places the column just left of `before`, or at the right end when `None`.
     MoveColumn { column: i64, before: Option<i64> },
+    /// Saves the editable fields (title, description, type, priority, assignee,
+    /// estimate, due date, archived).
+    UpdateTicket(Ticket),
     DeleteTicket(i64),
+    SetLabels { ticket: i64, labels: Vec<i64> },
+    /// Creates a board label, optionally adding it to `ticket`.
+    CreateLabel { name: String, color: u32, ticket: Option<i64> },
+    AddChecklistItem { ticket: i64, text: String },
+    UpdateChecklistItem(ChecklistItem),
+    DeleteChecklistItem(i64),
+    AddComment { ticket: i64, body: String },
+    UpdateComment { id: i64, body: String },
+    DeleteComment(i64),
+    OpenTicket(i64),
+    CloseTicket,
+    Undo,
     Reload,
     /// Ask the user before applying `then`.
     Confirm { title: String, message: String, then: Box<BoardAction> },
+}
+
+/// How to reverse one change to a ticket. Checklist and comment edits are not undoable.
+enum Undo {
+    Created { ticket: i64, key: String },
+    Moved { ticket: i64, key: String, column: i64, before: Option<i64> },
+    Updated { previous: Ticket },
+    Labels { ticket: i64, key: String, labels: Vec<i64> },
+    Deleted(Box<TicketDetail>),
+}
+
+impl Undo {
+    fn describe(&self) -> String {
+        match self {
+            Undo::Created { key, .. } => format!("creating {key}"),
+            Undo::Moved { key, .. } => format!("moving {key}"),
+            Undo::Updated { previous } => format!("editing {}", previous.key),
+            Undo::Labels { key, .. } => format!("label change on {key}"),
+            Undo::Deleted(d) => format!("deleting {}", d.ticket.key),
+        }
+    }
 }
 
 /// Drag payloads; kept distinct so a card can't be dropped between columns and vice versa.
@@ -40,6 +78,9 @@ pub struct BoardView {
     /// Column with an open quick-add box, and the text typed so far.
     adding: Option<(i64, String)>,
     collapsed: HashSet<i64>,
+    /// The ticket open in the side panel.
+    editor: Option<Editor>,
+    undo: Vec<Undo>,
 }
 
 impl BoardView {
@@ -51,24 +92,43 @@ impl BoardView {
             data: db.load_board(board.id)?,
             adding: None,
             collapsed: HashSet::new(),
+            editor: None,
+            undo: Vec::new(),
         })
     }
 
+    /// Re-reads the board and the open ticket, closing the panel if the ticket is gone.
     pub fn reload(&mut self, db: &Db) -> db::Result<()> {
         self.data = db.load_board(self.data.board.id)?;
+        if let Some(editor) = self.editor.as_mut() {
+            if self.data.tickets.iter().any(|t| t.id == editor.ticket_id()) {
+                editor.refresh(db.ticket_detail(editor.ticket_id())?);
+            } else {
+                self.editor = None;
+            }
+        }
         Ok(())
     }
 
-    /// Writes the action to the database and reloads. `Confirm` is the app's job and
-    /// is ignored here.
+    /// Writes the action to the database, records how to undo it, and reloads.
+    /// `Confirm` is the app's job and is ignored here.
     pub fn apply(&mut self, db: &mut Db, action: BoardAction) -> db::Result<()> {
         match action {
             BoardAction::CreateTicket { column, title } => {
-                db.create_ticket(column, &title)?;
+                let t = db.create_ticket(column, &title)?;
+                self.push_undo(Undo::Created { ticket: t.id, key: t.key });
             }
             BoardAction::MoveTicket { ticket, column, before } => {
-                let index = self.index_before(column, ticket, before);
-                db.move_ticket(ticket, column, index)?;
+                if let Some(t) = self.ticket(ticket) {
+                    let undo = Undo::Moved {
+                        ticket,
+                        key: t.key.clone(),
+                        column: t.column_id,
+                        before: self.next_in_column(t),
+                    };
+                    db.move_ticket(ticket, column, self.index_before(column, ticket, before))?;
+                    self.push_undo(undo);
+                }
             }
             BoardAction::MoveColumn { column, before } => {
                 let index = self
@@ -80,10 +140,88 @@ impl BoardView {
                     .unwrap_or(usize::MAX);
                 db.move_column(column, index)?;
             }
-            BoardAction::DeleteTicket(id) => db.delete_ticket(id)?,
+            BoardAction::UpdateTicket(ticket) => {
+                if let Some(previous) = self.ticket(ticket.id).cloned() {
+                    if !db::describe_changes(&previous, &ticket).is_empty() {
+                        db.update_ticket(&ticket)?;
+                        self.push_undo(Undo::Updated { previous });
+                    }
+                }
+            }
+            BoardAction::DeleteTicket(id) => {
+                let snapshot = db.ticket_detail(id)?;
+                db.delete_ticket(id)?;
+                self.push_undo(Undo::Deleted(Box::new(snapshot)));
+            }
+            BoardAction::SetLabels { ticket, labels } => {
+                if let Some(t) = self.ticket(ticket) {
+                    let undo = Undo::Labels { ticket, key: t.key.clone(), labels: t.label_ids.clone() };
+                    db.set_ticket_labels(ticket, &labels)?;
+                    self.push_undo(undo);
+                }
+            }
+            BoardAction::CreateLabel { name, color, ticket } => {
+                let label = db.create_label(self.data.board.id, &name, color)?;
+                if let Some(t) = ticket.and_then(|id| self.ticket(id)) {
+                    let mut labels = t.label_ids.clone();
+                    labels.push(label.id);
+                    db.set_ticket_labels(t.id, &labels)?;
+                }
+            }
+            BoardAction::AddChecklistItem { ticket, text } => {
+                db.add_checklist_item(ticket, &text)?;
+            }
+            BoardAction::UpdateChecklistItem(item) => db.update_checklist_item(&item)?,
+            BoardAction::DeleteChecklistItem(id) => db.delete_checklist_item(id)?,
+            BoardAction::AddComment { ticket, body } => {
+                db.add_comment(ticket, &body)?;
+            }
+            BoardAction::UpdateComment { id, body } => db.update_comment(id, &body)?,
+            BoardAction::DeleteComment(id) => db.delete_comment(id)?,
+            BoardAction::OpenTicket(id) => self.editor = Some(Editor::new(db.ticket_detail(id)?)),
+            BoardAction::CloseTicket => self.editor = None,
+            BoardAction::Undo => {
+                if let Some(undo) = self.undo.pop() {
+                    self.revert(db, undo)?;
+                }
+            }
             BoardAction::Reload | BoardAction::Confirm { .. } => {}
         }
         self.reload(db)
+    }
+
+    fn revert(&mut self, db: &mut Db, undo: Undo) -> db::Result<()> {
+        match undo {
+            Undo::Created { ticket, .. } => db.delete_ticket(ticket),
+            Undo::Moved { ticket, column, before, .. } => {
+                db.move_ticket(ticket, column, self.index_before(column, ticket, before))
+            }
+            Undo::Updated { previous } => db.update_ticket(&previous),
+            Undo::Labels { ticket, labels, .. } => db.set_ticket_labels(ticket, &labels),
+            Undo::Deleted(snapshot) => db.restore_ticket(&snapshot),
+        }
+    }
+
+    fn push_undo(&mut self, undo: Undo) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(undo);
+    }
+
+    fn ticket(&self, id: i64) -> Option<&Ticket> {
+        self.data.tickets.iter().find(|t| t.id == id)
+    }
+
+    /// The unarchived ticket directly below `t` in its column, if any.
+    fn next_in_column(&self, t: &Ticket) -> Option<i64> {
+        self.data
+            .tickets
+            .iter()
+            .filter(|o| o.column_id == t.column_id && !o.archived)
+            .skip_while(|o| o.id != t.id)
+            .nth(1)
+            .map(|o| o.id)
     }
 
     /// Converts "above ticket `before`" into the index `Db::move_ticket` expects: a
@@ -102,20 +240,29 @@ impl BoardView {
 // ---------------------------------------------------------------- rendering
 
 pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
-    let open_tickets = view.data.tickets.iter().filter(|t| !t.archived).count();
-    ui.horizontal(|ui| {
-        ui.weak(format!("{open_tickets} tickets"));
-        if ui.button("New ticket").on_hover_text("Add a ticket to the first column").clicked() {
-            if let Some(first) = view.data.columns.iter().find(|c| !c.archived) {
-                view.collapsed.remove(&first.id);
-                view.adding = Some((first.id, String::new()));
-            }
-        }
-        if ui.button("Refresh").clicked() {
-            acts.push(BoardAction::Reload);
-        }
-    });
+    toolbar(ui, view, acts);
     ui.add_space(4.0);
+
+    // Shortcuts apply only while no text field has focus, so typing is never hijacked.
+    if !ui.ctx().wants_keyboard_input() {
+        let (undo, escape) = ui.input(|i| {
+            (i.modifiers.command && i.key_pressed(egui::Key::Z), i.key_pressed(egui::Key::Escape))
+        });
+        if undo && !view.undo.is_empty() {
+            acts.push(BoardAction::Undo);
+        }
+        if escape && view.editor.is_some() {
+            acts.push(BoardAction::CloseTicket);
+        }
+    }
+
+    if let Some(editor) = view.editor.as_mut() {
+        egui::SidePanel::right("ticket_panel")
+            .resizable(true)
+            .default_width(440.0)
+            .min_width(320.0)
+            .show_inside(ui, |ui| ticket_panel::panel_ui(ui, editor, &view.data, acts));
+    }
 
     let columns: Vec<Column> = view.data.columns.iter().filter(|c| !c.archived).cloned().collect();
     let mut column_rects: Vec<(i64, Rect)> = Vec::new();
@@ -134,6 +281,41 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
     column_drop(ui, &column_rects, acts);
 }
 
+fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
+    let open_tickets = view.data.tickets.iter().filter(|t| !t.archived).count();
+    let archived: Vec<&Ticket> = view.data.tickets.iter().filter(|t| t.archived).collect();
+    ui.horizontal(|ui| {
+        if ui.button("New ticket").on_hover_text("Add a ticket to the first column").clicked() {
+            if let Some(first) = view.data.columns.iter().find(|c| !c.archived) {
+                view.collapsed.remove(&first.id);
+                view.adding = Some((first.id, String::new()));
+            }
+        }
+        let undo_hint = view.undo.last().map(|u| format!("Undo {} (Ctrl+Z)", u.describe()));
+        let undo = ui.add_enabled(undo_hint.is_some(), egui::Button::new("↶ Undo"));
+        if undo.on_hover_text(undo_hint.as_deref().unwrap_or("Nothing to undo")).clicked() {
+            acts.push(BoardAction::Undo);
+        }
+        if ui.button("Refresh").clicked() {
+            acts.push(BoardAction::Reload);
+        }
+        ui.separator();
+        ui.weak(format!("{open_tickets} tickets"));
+        if !archived.is_empty() {
+            ui.menu_button(format!("Archived ({})", archived.len()), |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for t in &archived {
+                        if ui.button(format!("{}  {}", t.key, t.title)).clicked() {
+                            acts.push(BoardAction::OpenTicket(t.id));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
 /// Draws one column and handles ticket drops onto it. Returns the column's rect.
 fn column_ui(
     ui: &mut egui::Ui,
@@ -146,6 +328,7 @@ fn column_ui(
     let tickets: Vec<Ticket> =
         view.data.tickets.iter().filter(|t| t.column_id == column.id && !t.archived).cloned().collect();
     let menu = columns_for_menu(&view.data);
+    let selected = view.editor.as_ref().map(Editor::ticket_id);
     let count = tickets.len();
     let over_limit = column.wip_limit.is_some_and(|n| count > n as usize);
     let collapsed = view.collapsed.contains(&column.id);
@@ -189,7 +372,8 @@ fn column_ui(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = CARD_GAP;
                         for ticket in &tickets {
-                            let rect = ticket_card(ui, &view.data, &menu, ticket, column.is_done, acts);
+                            let selected = selected == Some(ticket.id);
+                            let rect = ticket_card(ui, &view.data, &menu, ticket, column.is_done, selected, acts);
                             card_rects.push((ticket.id, rect));
                         }
                         if tickets.is_empty() {
@@ -274,13 +458,15 @@ fn columns_for_menu(data: &BoardData) -> Vec<(i64, String)> {
     data.columns.iter().filter(|c| !c.archived).map(|c| (c.id, c.name.clone())).collect()
 }
 
-/// Draws a ticket card that can be dragged to another position. Returns where it was laid out.
+/// Draws a ticket card that opens on click and can be dragged to another position.
+/// Returns where it was laid out.
 fn ticket_card(
     ui: &mut egui::Ui,
     data: &BoardData,
     columns: &[(i64, String)],
     ticket: &Ticket,
     done: bool,
+    selected: bool,
     acts: &mut Vec<BoardAction>,
 ) -> Rect {
     let id = Id::new(("ticket", ticket.id));
@@ -293,16 +479,19 @@ fn ticket_card(
         if dragging {
             ui.set_opacity(0.35);
         }
-        card_body(ui, data, ticket, done)
+        card_body(ui, data, ticket, done, selected)
     });
     let rect = inner.response.rect;
-    let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::Grab);
+    let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        acts.push(if selected { BoardAction::CloseTicket } else { BoardAction::OpenTicket(ticket.id) });
+    }
 
     if dragging {
         // Draw a copy on a floating layer that follows the pointer.
         let layer = LayerId::new(Order::Tooltip, id);
         let ghost = ui.scope_builder(UiBuilder::new().layer_id(layer).max_rect(rect), |ui| {
-            card_body(ui, data, ticket, done)
+            card_body(ui, data, ticket, done, false)
         });
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
             let delta = pos - ghost.response.rect.center();
@@ -319,24 +508,40 @@ fn ticket_card(
                 }
             }
         });
+        if ui.button("Open").clicked() {
+            acts.push(BoardAction::OpenTicket(ticket.id));
+            ui.close_menu();
+        }
+        if ui.button("Archive").clicked() {
+            acts.push(BoardAction::UpdateTicket(Ticket { archived: true, ..ticket.clone() }));
+            ui.close_menu();
+        }
         ui.separator();
         if ui.button(RichText::new("Delete…").color(RED)).clicked() {
-            acts.push(BoardAction::Confirm {
-                title: "Delete ticket".into(),
-                message: format!("Delete {} \"{}\"?\nThis cannot be undone.", ticket.key, ticket.title),
-                then: Box::new(BoardAction::DeleteTicket(ticket.id)),
-            });
+            acts.push(confirm_delete(ticket));
             ui.close_menu();
         }
     });
     rect
 }
 
-fn card_body(ui: &mut egui::Ui, data: &BoardData, ticket: &Ticket, done: bool) {
+pub(crate) fn confirm_delete(ticket: &Ticket) -> BoardAction {
+    BoardAction::Confirm {
+        title: "Delete ticket".into(),
+        message: format!(
+            "Delete {} \"{}\" with its checklist and comments?\nYou can bring it back with Undo.",
+            ticket.key, ticket.title
+        ),
+        then: Box::new(BoardAction::DeleteTicket(ticket.id)),
+    }
+}
+
+fn card_body(ui: &mut egui::Ui, data: &BoardData, ticket: &Ticket, done: bool, selected: bool) {
     let visuals = ui.visuals();
+    let stroke = if selected { Stroke::new(2.0_f32, ACCENT) } else { visuals.widgets.noninteractive.bg_stroke };
     egui::Frame::new()
         .fill(visuals.window_fill)
-        .stroke(visuals.widgets.noninteractive.bg_stroke)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
@@ -393,7 +598,7 @@ fn card_body(ui: &mut egui::Ui, data: &BoardData, ticket: &Ticket, done: bool) {
         });
 }
 
-fn label_chip(ui: &mut egui::Ui, name: &str, color: Color32) {
+pub(crate) fn label_chip(ui: &mut egui::Ui, name: &str, color: Color32) {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.25))
         .stroke(Stroke::new(1.0_f32, color))
@@ -448,7 +653,7 @@ fn ticket_drop(ui: &mut egui::Ui, column: i64, rect: Rect, cards: &[(i64, Rect)]
     };
     let y = y.clamp(rect.top() + 4.0, rect.bottom() - 4.0);
     let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new("ticket_drop_line")));
-    painter.hline((rect.left() + 6.0)..=(rect.right() - 6.0), y, Stroke::new(2.0_f32, DROP_LINE));
+    painter.hline((rect.left() + 6.0)..=(rect.right() - 6.0), y, Stroke::new(2.0_f32, ACCENT));
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
 
     if ui.input(|i| i.pointer.any_released()) {
@@ -495,7 +700,7 @@ fn column_drop(ui: &mut egui::Ui, columns: &[(i64, Rect)], acts: &mut Vec<BoardA
     };
     let (top, bottom) = columns.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), (_, r)| (t.min(r.top()), b.max(r.bottom())));
     let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new("column_drop_line")));
-    painter.vline(x, top..=bottom, Stroke::new(3.0_f32, DROP_LINE));
+    painter.vline(x, top..=bottom, Stroke::new(3.0_f32, ACCENT));
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
 
     if ui.input(|i| i.pointer.any_released()) {
@@ -506,11 +711,11 @@ fn column_drop(ui: &mut egui::Ui, columns: &[(i64, Rect)], acts: &mut Vec<BoardA
 
 // ---------------------------------------------------------------- helpers
 
-fn rgb(c: u32) -> Color32 {
+pub(crate) fn rgb(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
-fn kind_icon(kind: TicketKind) -> &'static str {
+pub(crate) fn kind_icon(kind: TicketKind) -> &'static str {
     match kind {
         TicketKind::Task => "☑",
         TicketKind::Story => "📖",
@@ -519,7 +724,7 @@ fn kind_icon(kind: TicketKind) -> &'static str {
     }
 }
 
-fn kind_color(kind: TicketKind) -> Color32 {
+pub(crate) fn kind_color(kind: TicketKind) -> Color32 {
     match kind {
         TicketKind::Task => Color32::from_rgb(0x4e, 0x9a, 0xf1),
         TicketKind::Story => Color32::from_rgb(0x3f, 0xb9, 0x50),
@@ -528,7 +733,7 @@ fn kind_color(kind: TicketKind) -> Color32 {
     }
 }
 
-fn priority_marker(p: Priority) -> (&'static str, Color32) {
+pub(crate) fn priority_marker(p: Priority) -> (&'static str, Color32) {
     match p {
         Priority::Low => ("⏷", Color32::from_rgb(0x5a, 0x9b, 0xe6)),
         Priority::Medium => ("=", YELLOW),
@@ -537,39 +742,14 @@ fn priority_marker(p: Priority) -> (&'static str, Color32) {
     }
 }
 
-/// Today's local-agnostic UTC date as `YYYY-MM-DD`, for comparing with due dates.
-fn today() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-/// Days since 1970-01-01 to a Gregorian date (Howard Hinnant's algorithm).
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+/// Today's local date as `YYYY-MM-DD`, the format due dates are stored in.
+pub(crate) fn today() -> String {
+    chrono::Local::now().date_naive().format("%Y-%m-%d").to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(20_736), (2026, 10, 10));
-        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
-    }
 
     #[test]
     fn drops_are_resolved_against_neighbours() {
@@ -598,5 +778,57 @@ mod tests {
         let done = view.data.columns[3].id;
         view.apply(&mut db, BoardAction::MoveColumn { column: done, before: Some(todo) }).unwrap();
         assert_eq!(view.data.columns[0].name, "Done");
+    }
+
+    #[test]
+    fn undo_reverses_moves_edits_label_changes_and_deletes() {
+        let mut db = Db::open_in_memory().unwrap();
+        let project = Project::new("Demo".into());
+        let mut view = BoardView::open(&mut db, &project).unwrap();
+        let (todo, doing) = (view.data.columns[0].id, view.data.columns[1].id);
+        for title in ["a", "b"] {
+            view.apply(&mut db, BoardAction::CreateTicket { column: todo, title: title.into() }).unwrap();
+        }
+        let a = view.data.tickets[0].clone();
+        let order = |v: &BoardView| -> Vec<(i64, String)> {
+            v.data.tickets.iter().map(|t| (t.column_id, t.title.clone())).collect()
+        };
+        let undo = |v: &mut BoardView, db: &mut Db| v.apply(db, BoardAction::Undo).unwrap();
+
+        // Move: "a" goes back above "b" in To Do.
+        let before = order(&view);
+        view.apply(&mut db, BoardAction::MoveTicket { ticket: a.id, column: doing, before: None }).unwrap();
+        undo(&mut view, &mut db);
+        assert_eq!(order(&view), before);
+
+        // Edit, with an open panel that follows along.
+        view.apply(&mut db, BoardAction::OpenTicket(a.id)).unwrap();
+        let edited = Ticket { priority: Priority::Urgent, title: "A!".into(), ..view.ticket(a.id).unwrap().clone() };
+        view.apply(&mut db, BoardAction::UpdateTicket(edited.clone())).unwrap();
+        view.apply(&mut db, BoardAction::UpdateTicket(edited)).unwrap(); // unchanged: no undo entry
+        assert_eq!(view.undo.len(), 3); // two creates + the edit
+        undo(&mut view, &mut db);
+        let restored = view.ticket(a.id).unwrap();
+        assert_eq!((restored.title.as_str(), restored.priority), ("a", Priority::Medium));
+
+        // Labels.
+        view.apply(&mut db, BoardAction::CreateLabel { name: "ui".into(), color: 0, ticket: Some(a.id) }).unwrap();
+        let label = view.data.labels[0].id;
+        view.apply(&mut db, BoardAction::SetLabels { ticket: a.id, labels: vec![] }).unwrap();
+        undo(&mut view, &mut db);
+        assert_eq!(view.ticket(a.id).unwrap().label_ids, vec![label]);
+
+        // Delete closes the open panel; undo brings the ticket back with its comment.
+        view.apply(&mut db, BoardAction::AddComment { ticket: a.id, body: "hi".into() }).unwrap();
+        view.apply(&mut db, BoardAction::DeleteTicket(a.id)).unwrap();
+        assert!(view.editor.is_none() && view.ticket(a.id).is_none());
+        undo(&mut view, &mut db);
+        assert_eq!(order(&view), before);
+        assert_eq!(db.ticket_detail(a.id).unwrap().comments.len(), 1);
+
+        // Undoing a create removes the ticket; only the two creates are left on the stack.
+        assert_eq!(view.undo.len(), 2);
+        undo(&mut view, &mut db);
+        assert_eq!(order(&view), [(todo, "a".to_string())]);
     }
 }
