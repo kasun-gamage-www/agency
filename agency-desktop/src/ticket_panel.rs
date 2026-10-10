@@ -456,7 +456,7 @@ fn parse_estimate(text: &str) -> Option<Option<f64>> {
     text.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(Some)
 }
 
-fn ago(ts: i64) -> String {
+pub(crate) fn ago(ts: i64) -> String {
     let secs = (chrono::Utc::now().timestamp() - ts).max(0);
     match secs {
         0..=59 => "just now".to_string(),

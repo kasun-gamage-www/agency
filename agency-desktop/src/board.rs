@@ -4,6 +4,7 @@
 
 use crate::db::{self, BoardData, ChecklistItem, Column, Db, Priority, Ticket, TicketDetail, TicketKind};
 use crate::store::Project;
+use crate::ticket_list::{self, ListState};
 use crate::ticket_panel::{self, Editor};
 use eframe::egui::{
     self, emath::TSTransform, Color32, CornerRadius, CursorIcon, Id, LayerId, Margin, Order, Rect,
@@ -41,6 +42,8 @@ pub enum BoardAction {
     DeleteComment(i64),
     OpenTicket(i64),
     CloseTicket,
+    /// Several changes applied together and undone as one step (bulk edits).
+    Batch(Vec<BoardAction>),
     Undo,
     Reload,
     /// Ask the user before applying `then`.
@@ -54,11 +57,14 @@ enum Undo {
     Updated { previous: Ticket },
     Labels { ticket: i64, key: String, labels: Vec<i64> },
     Deleted(Box<TicketDetail>),
+    /// Reverted last-first.
+    Batch(Vec<Undo>),
 }
 
 impl Undo {
     fn describe(&self) -> String {
         match self {
+            Undo::Batch(items) => format!("bulk change to {} tickets", items.len()),
             Undo::Created { key, .. } => format!("creating {key}"),
             Undo::Moved { key, .. } => format!("moving {key}"),
             Undo::Updated { previous } => format!("editing {}", previous.key),
@@ -72,15 +78,23 @@ impl Undo {
 struct TicketDrag(i64);
 struct ColumnDrag(i64);
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ViewMode {
+    Board,
+    List,
+}
+
 pub struct BoardView {
     pub project_id: String,
-    data: BoardData,
+    pub(crate) data: BoardData,
     /// Column with an open quick-add box, and the text typed so far.
-    adding: Option<(i64, String)>,
+    pub(crate) adding: Option<(i64, String)>,
     collapsed: HashSet<i64>,
     /// The ticket open in the side panel.
-    editor: Option<Editor>,
+    pub(crate) editor: Option<Editor>,
     undo: Vec<Undo>,
+    mode: ViewMode,
+    pub(crate) list: ListState,
 }
 
 impl BoardView {
@@ -94,6 +108,8 @@ impl BoardView {
             collapsed: HashSet::new(),
             editor: None,
             undo: Vec::new(),
+            mode: ViewMode::Board,
+            list: ListState::default(),
         })
     }
 
@@ -113,7 +129,32 @@ impl BoardView {
     /// Writes the action to the database, records how to undo it, and reloads.
     /// `Confirm` is the app's job and is ignored here.
     pub fn apply(&mut self, db: &mut Db, action: BoardAction) -> db::Result<()> {
+        let result = self.apply_one(db, action);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.drain(..self.undo.len() - UNDO_LIMIT);
+        }
+        // Reload even after a failure, which may have left part of a batch applied.
+        self.reload(db).and(result)
+    }
+
+    fn apply_one(&mut self, db: &mut Db, action: BoardAction) -> db::Result<()> {
         match action {
+            BoardAction::Batch(actions) => {
+                let mark = self.undo.len();
+                let mut result = Ok(());
+                for action in actions {
+                    // Each step works from fresh data, since earlier steps move tickets.
+                    result = self.apply_one(db, action).and_then(|_| self.reload(db));
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                let steps = self.undo.split_off(mark);
+                if !steps.is_empty() {
+                    self.undo.push(Undo::Batch(steps));
+                }
+                return result;
+            }
             BoardAction::CreateTicket { column, title } => {
                 let t = db.create_ticket(column, &title)?;
                 self.push_undo(Undo::Created { ticket: t.id, key: t.key });
@@ -187,11 +228,18 @@ impl BoardView {
             }
             BoardAction::Reload | BoardAction::Confirm { .. } => {}
         }
-        self.reload(db)
+        Ok(())
     }
 
     fn revert(&mut self, db: &mut Db, undo: Undo) -> db::Result<()> {
         match undo {
+            Undo::Batch(steps) => {
+                for step in steps.into_iter().rev() {
+                    self.revert(db, step)?;
+                    self.reload(db)?;
+                }
+                Ok(())
+            }
             Undo::Created { ticket, .. } => db.delete_ticket(ticket),
             Undo::Moved { ticket, column, before, .. } => {
                 db.move_ticket(ticket, column, self.index_before(column, ticket, before))
@@ -202,14 +250,12 @@ impl BoardView {
         }
     }
 
+    /// Trimmed to `UNDO_LIMIT` by `apply`, so a batch can't lose its own earlier steps.
     fn push_undo(&mut self, undo: Undo) {
-        if self.undo.len() == UNDO_LIMIT {
-            self.undo.remove(0);
-        }
         self.undo.push(undo);
     }
 
-    fn ticket(&self, id: i64) -> Option<&Ticket> {
+    pub(crate) fn ticket(&self, id: i64) -> Option<&Ticket> {
         self.data.tickets.iter().find(|t| t.id == id)
     }
 
@@ -264,6 +310,11 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
             .show_inside(ui, |ui| ticket_panel::panel_ui(ui, editor, &view.data, acts));
     }
 
+    if view.mode == ViewMode::List {
+        ticket_list::list_ui(ui, view, acts);
+        return;
+    }
+
     let columns: Vec<Column> = view.data.columns.iter().filter(|c| !c.archived).cloned().collect();
     let mut column_rects: Vec<(i64, Rect)> = Vec::new();
 
@@ -285,6 +336,9 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
     let open_tickets = view.data.tickets.iter().filter(|t| !t.archived).count();
     let archived: Vec<&Ticket> = view.data.tickets.iter().filter(|t| t.archived).collect();
     ui.horizontal(|ui| {
+        ui.selectable_value(&mut view.mode, ViewMode::Board, "▦ Board");
+        ui.selectable_value(&mut view.mode, ViewMode::List, "☰ List");
+        ui.separator();
         if ui.button("New ticket").on_hover_text("Add a ticket to the first column").clicked() {
             if let Some(first) = view.data.columns.iter().find(|c| !c.archived) {
                 view.collapsed.remove(&first.id);
@@ -609,7 +663,7 @@ pub(crate) fn label_chip(ui: &mut egui::Ui, name: &str, color: Color32) {
 
 /// The "+ Add ticket" button, or the text box it opens. Enter adds the ticket and keeps
 /// the box open for the next one; Escape or clicking away closes it.
-fn quick_add(ui: &mut egui::Ui, view: &mut BoardView, column: i64, acts: &mut Vec<BoardAction>) {
+pub(crate) fn quick_add(ui: &mut egui::Ui, view: &mut BoardView, column: i64, acts: &mut Vec<BoardAction>) {
     ui.add_space(4.0);
     match &mut view.adding {
         Some((col, text)) if *col == column => {
@@ -778,6 +832,37 @@ mod tests {
         let done = view.data.columns[3].id;
         view.apply(&mut db, BoardAction::MoveColumn { column: done, before: Some(todo) }).unwrap();
         assert_eq!(view.data.columns[0].name, "Done");
+    }
+
+    #[test]
+    fn a_batch_is_undone_as_one_step() {
+        let mut db = Db::open_in_memory().unwrap();
+        let project = Project::new("Demo".into());
+        let mut view = BoardView::open(&mut db, &project).unwrap();
+        let (todo, done) = (view.data.columns[0].id, view.data.columns[3].id);
+        for title in ["a", "b", "c"] {
+            view.apply(&mut db, BoardAction::CreateTicket { column: todo, title: title.into() }).unwrap();
+        }
+        let snapshot = |v: &BoardView| -> Vec<(i64, String, Priority)> {
+            v.data.tickets.iter().map(|t| (t.column_id, t.title.clone(), t.priority)).collect()
+        };
+        let before = snapshot(&view);
+        let (a, c) = (view.data.tickets[0].clone(), view.data.tickets[2].clone());
+
+        view.apply(
+            &mut db,
+            BoardAction::Batch(vec![
+                BoardAction::MoveTicket { ticket: a.id, column: done, before: None },
+                BoardAction::MoveTicket { ticket: c.id, column: done, before: None },
+                BoardAction::UpdateTicket(Ticket { priority: Priority::High, ..a.clone() }),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(view.data.tickets.iter().filter(|t| t.column_id == done).count(), 2);
+        assert_eq!(view.undo.len(), 4);
+
+        view.apply(&mut db, BoardAction::Undo).unwrap();
+        assert_eq!(snapshot(&view), before);
     }
 
     #[test]

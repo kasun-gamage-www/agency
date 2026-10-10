@@ -6,6 +6,7 @@ mod db;
 mod git;
 mod store;
 mod terminal;
+mod ticket_list;
 mod ticket_panel;
 
 fn main() -> eframe::Result<()> {
