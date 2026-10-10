@@ -8,8 +8,9 @@ use crate::db::{
 };
 use crate::filter::{self, Filter};
 use crate::store::Project;
-use crate::ticket_list::{self, ListState};
+use crate::ticket_list::{self, ListPrefs, ListState};
 use crate::ticket_panel::{self, Editor};
+use serde::{Deserialize, Serialize};
 use eframe::egui::{
     self, emath::TSTransform, Color32, CornerRadius, CursorIcon, Id, LayerId, Margin, Order, Rect,
     RichText, Sense, Stroke, UiBuilder,
@@ -109,10 +110,20 @@ pub struct GitRef {
 struct TicketDrag(i64);
 struct ColumnDrag(i64);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) enum ViewMode {
+    #[default]
     Board,
     List,
+}
+
+/// How a board is viewed, remembered per project between sessions.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewPrefs {
+    mode: ViewMode,
+    collapsed: Vec<i64>,
+    list: ListPrefs,
 }
 
 pub struct BoardView {
@@ -132,6 +143,7 @@ pub struct BoardView {
     pub repos: Vec<PathBuf>,
     /// Short status line shown in the toolbar, e.g. the result of a git sync.
     pub notice: Option<String>,
+    show_shortcuts: bool,
 }
 
 impl BoardView {
@@ -151,7 +163,21 @@ impl BoardView {
             filter: Filter::default(),
             repos: project.repos.clone(),
             notice: None,
+            show_shortcuts: false,
         })
+    }
+
+    pub fn prefs(&self) -> ViewPrefs {
+        let mut collapsed: Vec<i64> = self.collapsed.iter().copied().collect();
+        collapsed.sort_unstable();
+        ViewPrefs { mode: self.mode, collapsed, list: self.list.prefs() }
+    }
+
+    /// Ids of columns deleted since the prefs were saved are simply never matched.
+    pub fn set_prefs(&mut self, prefs: &ViewPrefs) {
+        self.mode = prefs.mode;
+        self.collapsed = prefs.collapsed.iter().copied().collect();
+        self.list.set_prefs(&prefs.list);
     }
 
     /// Re-reads the board and the open ticket, closing the panel if the ticket is gone.
@@ -343,6 +369,30 @@ impl BoardView {
         self.reload(db)
     }
 
+    /// Opens the quick-add box in the first visible column.
+    fn start_new_ticket(&mut self) {
+        if let Some(first) = self.data.columns.iter().find(|c| !c.archived) {
+            self.collapsed.remove(&first.id);
+            self.adding = Some((first.id, String::new()));
+        }
+    }
+
+    /// Tickets as they appear on the board, column by column, skipping any the
+    /// filters or collapsed columns hide.
+    fn board_order(&self) -> Vec<i64> {
+        self.data
+            .columns
+            .iter()
+            .filter(|c| !c.archived && !self.collapsed.contains(&c.id))
+            .flat_map(|c| {
+                self.data.tickets.iter().filter(move |t| {
+                    t.column_id == c.id && !t.archived && self.filter.matches(&self.data, t)
+                })
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+
     /// False for archived columns, whose tickets are hidden with them.
     pub(crate) fn column_visible(&self, id: i64) -> bool {
         self.data.columns.iter().any(|c| c.id == id && !c.archived)
@@ -382,18 +432,8 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
     toolbar(ui, view, acts);
     ui.add_space(4.0);
 
-    // Shortcuts apply only while no text field has focus, so typing is never hijacked.
-    if !ui.ctx().wants_keyboard_input() {
-        let (undo, escape) = ui.input(|i| {
-            (i.modifiers.command && i.key_pressed(egui::Key::Z), i.key_pressed(egui::Key::Escape))
-        });
-        if undo && !view.undo.is_empty() {
-            acts.push(BoardAction::Undo);
-        }
-        if escape && view.editor.is_some() {
-            acts.push(BoardAction::CloseTicket);
-        }
-    }
+    shortcuts(ui, view, acts);
+    shortcuts_window(ui.ctx(), &mut view.show_shortcuts);
 
     if let Some(editor) = view.editor.as_mut() {
         egui::SidePanel::right("ticket_panel")
@@ -412,6 +452,22 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
     let columns: Vec<Column> = view.data.columns.iter().filter(|c| !c.archived).cloned().collect();
     let mut column_rects: Vec<(i64, Rect)> = Vec::new();
 
+    // Hints for an empty board; the columns stay visible below so they can still be used.
+    let none_match = view.filter.active()
+        && !view.data.tickets.iter().any(|t| {
+            !t.archived && view.column_visible(t.column_id) && view.filter.matches(&view.data, t)
+        });
+    if columns.is_empty() {
+        ticket_list::empty_state(ui, "No columns", "Add a column on the right, or restore one in ⚙ Settings.");
+    } else if view.data.tickets.is_empty() {
+        ui.weak("This board is empty. Press N or \"+ Add ticket\" to create a ticket, drag cards between \
+                 columns, and use ⚙ Settings to rename, recolour or add columns. Press ? for shortcuts.");
+        ui.add_space(4.0);
+    } else if none_match {
+        ui.weak("No tickets match the search and filters.");
+        ui.add_space(4.0);
+    }
+
     egui::ScrollArea::horizontal().id_salt("board_columns").auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -427,6 +483,95 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
     column_drop(ui, &column_rects, acts);
 }
 
+/// Keys, and what they do, for the help window.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("N", "New ticket"),
+    ("/  or  Ctrl+F", "Search"),
+    ("V", "Switch between board and list"),
+    ("J / K  or  ↓ / ↑", "Open the next / previous ticket"),
+    ("Esc", "Close the ticket panel, or clear the search"),
+    ("Delete", "Delete the open ticket"),
+    ("Ctrl+Z", "Undo"),
+    ("F5", "Refresh"),
+    ("Ctrl+A", "Select all rows (list)"),
+    ("Ctrl+click", "Add a row to the selection (list)"),
+    ("?", "Show these shortcuts"),
+];
+
+/// Board-wide keys. They apply only while no text field has focus, so typing is never hijacked.
+fn shortcuts(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
+    use egui::{Key, Modifiers};
+    if ui.ctx().wants_keyboard_input() {
+        return;
+    }
+    let pressed = |key: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+    if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) && !view.undo.is_empty() {
+        acts.push(BoardAction::Undo);
+    }
+    // Escape is left alone otherwise, for menus and dialogs.
+    if view.editor.is_some() && pressed(Key::Escape) {
+        acts.push(BoardAction::CloseTicket);
+    }
+    if pressed(Key::N) {
+        view.start_new_ticket();
+    }
+    if pressed(Key::Slash) {
+        filter::focus_search(ui.ctx());
+    }
+    if pressed(Key::V) {
+        view.mode = if view.mode == ViewMode::Board { ViewMode::List } else { ViewMode::Board };
+    }
+    if pressed(Key::F5) {
+        acts.push(BoardAction::Reload);
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Questionmark) || i.consume_key(Modifiers::NONE, Key::Questionmark)) {
+        view.show_shortcuts = !view.show_shortcuts;
+    }
+    let open = view.editor.as_ref().map(Editor::ticket_id);
+    if pressed(Key::Delete) {
+        if let Some(t) = open.and_then(|id| view.ticket(id)) {
+            acts.push(confirm_delete(t));
+        }
+    }
+    let step = if pressed(Key::J) || pressed(Key::ArrowDown) {
+        1
+    } else if pressed(Key::K) || pressed(Key::ArrowUp) {
+        -1
+    } else {
+        0
+    };
+    if step != 0 {
+        let order = match view.mode {
+            ViewMode::Board => view.board_order(),
+            ViewMode::List => ticket_list::visible_ids(view),
+        };
+        let next = match open.and_then(|id| order.iter().position(|o| *o == id)) {
+            Some(i) => order.get(i.wrapping_add_signed(step)).copied(),
+            None => order.first().copied(),
+        };
+        if let Some(id) = next {
+            acts.push(BoardAction::OpenTicket(id));
+        }
+    }
+}
+
+fn shortcuts_window(ctx: &egui::Context, open: &mut bool) {
+    egui::Window::new("Keyboard shortcuts")
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Grid::new("shortcuts").num_columns(2).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
+                for (keys, what) in SHORTCUTS {
+                    ui.label(RichText::new(*keys).monospace().strong());
+                    ui.label(*what);
+                    ui.end_row();
+                }
+            });
+        });
+}
+
 fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
     let open: Vec<&Ticket> =
         view.data.tickets.iter().filter(|t| !t.archived && view.column_visible(t.column_id)).collect();
@@ -436,23 +581,21 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
     } else {
         format!("{} tickets", open.len())
     };
-    let archived: Vec<&Ticket> = view.data.tickets.iter().filter(|t| t.archived).collect();
+    // Cloned so the closure below can borrow `view` mutably.
+    let archived: Vec<Ticket> = view.data.tickets.iter().filter(|t| t.archived).cloned().collect();
     ui.horizontal(|ui| {
         ui.selectable_value(&mut view.mode, ViewMode::Board, "▦ Board");
         ui.selectable_value(&mut view.mode, ViewMode::List, "☰ List");
         ui.separator();
-        if ui.button("New ticket").on_hover_text("Add a ticket to the first column").clicked() {
-            if let Some(first) = view.data.columns.iter().find(|c| !c.archived) {
-                view.collapsed.remove(&first.id);
-                view.adding = Some((first.id, String::new()));
-            }
+        if ui.button("New ticket").on_hover_text("Add a ticket to the first column (N)").clicked() {
+            view.start_new_ticket();
         }
         let undo_hint = view.undo.last().map(|u| format!("Undo {} (Ctrl+Z)", u.describe()));
         let undo = ui.add_enabled(undo_hint.is_some(), egui::Button::new("↶ Undo"));
         if undo.on_hover_text(undo_hint.as_deref().unwrap_or("Nothing to undo")).clicked() {
             acts.push(BoardAction::Undo);
         }
-        if ui.button("Refresh").clicked() {
+        if ui.button("Refresh").on_hover_text("Reload the board (F5)").clicked() {
             acts.push(BoardAction::Reload);
         }
         if ui.button("⚙ Settings").on_hover_text("Columns, labels, WIP limits and ticket keys").clicked() {
@@ -465,6 +608,9 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
         ));
         if sync.on_disabled_hover_text("This project has no repositories").clicked() {
             acts.push(BoardAction::ScanGit);
+        }
+        if ui.button("⌨").on_hover_text("Keyboard shortcuts (?)").clicked() {
+            view.show_shortcuts = !view.show_shortcuts;
         }
         ui.separator();
         filter::search_box(ui, &mut view.filter, acts);
@@ -547,9 +693,24 @@ fn column_ui(
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = CARD_GAP;
+                        let visible = ui.clip_rect().expand(200.0);
                         for ticket in &tickets {
                             let selected = selected == Some(ticket.id);
-                            let rect = ticket_card(ui, &view.data, &menu, ticket, column.is_done, selected, acts);
+                            // Cards scrolled out of sight only reserve their last known height,
+                            // which keeps large columns cheap. A dragged card is always drawn.
+                            let height_id = Id::new(("card_height", ticket.id));
+                            let known = ui.data(|d| d.get_temp::<f32>(height_id));
+                            let dragged = ui.ctx().is_being_dragged(Id::new(("ticket", ticket.id)));
+                            let rect = match known {
+                                Some(h) if !dragged && !visible.intersects(Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h))) => {
+                                    ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover()).0
+                                }
+                                _ => {
+                                    let rect = ticket_card(ui, &view.data, &menu, ticket, column.is_done, selected, acts);
+                                    ui.data_mut(|d| d.insert_temp(height_id, rect.height()));
+                                    rect
+                                }
+                            };
                             card_rects.push((ticket.id, rect));
                         }
                         if filtered_out > 0 {
@@ -1005,6 +1166,70 @@ mod tests {
         let done = view.data.columns[3].id;
         view.apply(&mut db, BoardAction::MoveColumn { column: done, before: Some(todo) }).unwrap();
         assert_eq!(view.data.columns[0].name, "Done");
+    }
+
+    /// Renders a 1000-ticket board headlessly in both views. Run with
+    /// `cargo test --release large_board -- --nocapture` to see the timings.
+    #[test]
+    fn large_board_renders_in_both_views() {
+        use std::time::Instant;
+        let mut db = Db::open_in_memory().unwrap();
+        let mut view = BoardView::open(&mut db, &Project::new("Big".into())).unwrap();
+        let cols: Vec<i64> = view.data.columns.iter().map(|c| c.id).collect();
+        let label = db.create_label(view.data.board.id, "ui", db::PALETTE[0]).unwrap();
+        let start = Instant::now();
+        for i in 0..1000 {
+            let mut t = db.create_ticket(cols[i % cols.len()], &format!("Ticket number {i} with a longer title")).unwrap();
+            t.assignee = ["amy", "bo", ""][i % 3].into();
+            t.due_date = Some("2026-01-01".into());
+            db.update_ticket(&t).unwrap();
+            if i % 2 == 0 {
+                db.set_ticket_labels(t.id, &[label.id]).unwrap();
+            }
+        }
+        println!("create 1000: {:?}", start.elapsed());
+        let start = Instant::now();
+        view.reload(&db).unwrap();
+        println!("load board: {:?}", start.elapsed());
+        assert_eq!(view.data.tickets.len(), 1000);
+        let start = Instant::now();
+        view.apply(&mut db, BoardAction::Search("number 99".into())).unwrap();
+        println!("search: {:?} ({} hits)", start.elapsed(), view.filter.hits.as_ref().unwrap().len());
+        view.apply(&mut db, BoardAction::Search(String::new())).unwrap();
+
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            ..Default::default()
+        };
+        for mode in [ViewMode::Board, ViewMode::List] {
+            view.mode = mode;
+            for frame in 0..3 {
+                let mut acts = Vec::new();
+                let start = Instant::now();
+                let _ = ctx.run(input(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| board_ui(ui, &mut view, &mut acts));
+                });
+                println!("{} frame {frame}: {:?}", if mode == ViewMode::Board { "board" } else { "list" }, start.elapsed());
+                assert!(acts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn view_prefs_round_trip_through_json() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut view = BoardView::open(&mut db, &Project::new("Demo".into())).unwrap();
+        view.mode = ViewMode::List;
+        view.collapsed.insert(view.data.columns[1].id);
+        let json = serde_json::to_string(&view.prefs()).unwrap();
+
+        let mut fresh = BoardView::open(&mut db, &Project::new("Demo".into())).unwrap();
+        fresh.set_prefs(&serde_json::from_str(&json).unwrap());
+        assert!(fresh.mode == ViewMode::List && fresh.collapsed == view.collapsed);
+        // Older or partial saves fall back to defaults.
+        let partial: ViewPrefs = serde_json::from_str(r#"{"mode":"List"}"#).unwrap();
+        assert!(partial.mode == ViewMode::List && partial.collapsed.is_empty());
     }
 
     #[test]

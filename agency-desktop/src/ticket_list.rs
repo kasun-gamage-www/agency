@@ -10,12 +10,13 @@ use crate::filter::Filter;
 use crate::ticket_panel::ago;
 use eframe::egui::{self, Color32, RichText, Sense};
 use egui_extras::{Column as Col, TableBuilder};
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
 const ROW_HEIGHT: f32 = 26.0;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum SortBy {
     /// Column order, then position within the column, as on the board.
     Board,
@@ -29,7 +30,7 @@ pub(crate) enum SortBy {
     Updated,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum GroupBy {
     None,
     Status,
@@ -78,9 +79,52 @@ impl Default for ListState {
     }
 }
 
+/// The list settings worth keeping between sessions.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ListPrefs {
+    sort: SortBy,
+    descending: bool,
+    group: GroupBy,
+    show_archived: bool,
+}
+
+impl Default for ListPrefs {
+    fn default() -> Self {
+        ListState::default().prefs()
+    }
+}
+
+impl ListState {
+    pub fn prefs(&self) -> ListPrefs {
+        ListPrefs { sort: self.sort, descending: self.descending, group: self.group, show_archived: self.show_archived }
+    }
+
+    pub fn set_prefs(&mut self, p: &ListPrefs) {
+        (self.sort, self.descending, self.group, self.show_archived) = (p.sort, p.descending, p.group, p.show_archived);
+    }
+}
+
 enum Row<'a> {
     Group { key: String, label: String, count: usize, color: Option<Color32> },
     Ticket(&'a Ticket),
+}
+
+pub(crate) fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(title).heading().weak());
+        ui.add_space(4.0);
+        ui.weak(hint);
+    });
+}
+
+/// Ticket ids in the order the list shows them.
+pub(crate) fn visible_ids(view: &BoardView) -> Vec<i64> {
+    build_rows(&view.data, &view.list, &view.filter)
+        .iter()
+        .filter_map(|r| if let Row::Ticket(t) = r { Some(t.id) } else { None })
+        .collect()
 }
 
 pub fn list_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
@@ -101,10 +145,20 @@ pub fn list_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardActi
     if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
         state.selected.extend(visible.iter().copied());
     }
-    if rows.is_empty() {
-        ui.add_space(24.0);
-        let text = if view.filter.active() { "No tickets match the search and filters." } else { "No tickets yet. Use \"New ticket\" to add one." };
-        ui.vertical_centered(|ui| ui.weak(text));
+    // Status grouping lists every column, so check for tickets (shown or in a collapsed group).
+    let any = rows.iter().any(|r| match r {
+        Row::Ticket(_) => true,
+        Row::Group { count, .. } => *count > 0,
+    });
+    if !any {
+        let (title, hint) = if view.filter.active() {
+            ("No matching tickets", "Change the search or filters, or clear them with ✕ Clear.")
+        } else if data.tickets.is_empty() {
+            ("No tickets yet", "Press N or click \"New ticket\" to add the first one.")
+        } else {
+            ("Nothing to show", "Every ticket is archived. Tick \"Show archived\" to see them.")
+        };
+        empty_state(ui, title, hint);
         return;
     }
 

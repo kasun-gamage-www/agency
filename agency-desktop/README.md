@@ -10,6 +10,22 @@ A native desktop app (Rust + egui) for managing several git repositories as mult
 - **History**: commit graph across all branches or the current one, with filtering by message, author, hash or ref. Click a commit to see the full `git show` with a coloured diff. Right-click to copy its hash or check it out.
 - **Changes**: staged and unstaged file lists with per-file diffs. You can stage or unstage one file or all of them, discard changes (asks first), and commit or amend.
 - **Branches**: check out local or remote branches (remote ones get a tracking branch), create a branch, merge into the current branch, and delete a branch. Stash, then apply, pop or drop stashes.
+- **Project boards**: every project has an agile board, opened from **Board** under the project in the sidebar.
+  - **Board view**: kanban columns of ticket cards. Drag cards between and within columns, and drag column headers to reorder them. Columns can be collapsed.
+  - **List view**: a table you can sort and group (by status, priority, type or assignee). Edit status, priority and title inline. Ctrl+click or Ctrl+A to select rows, then move, re-prioritise, assign, label, archive or delete them together.
+  - **Tickets** have a key (e.g. `AD-12`), title, Markdown description, type, priority, assignee, estimate, due date, labels, checklist, comments, linked branches and commits, and an activity history. Click a card to edit it in the side panel.
+  - **Columns** are customisable in **⚙ Settings** or from each column's ⋯ menu. You can add, rename, recolour, reorder, archive or delete them; set WIP limits; mark "done" columns; and change the ticket key prefix and manage labels.
+  - **Search and filters**: full-text search (Ctrl+F or `/`) plus filter chips for labels, priority, type, assignee and overdue tickets, in both views.
+  - **Git**: branches and commits that mention a ticket key are linked to that ticket automatically, when the board opens or on **⎇ Sync git**. **Create branch** in the ticket panel makes and checks out `AD-12-short-title`. Click a link to open it in the repo view.
+  - **Undo** (Ctrl+Z) covers creating, moving, editing, labelling and deleting tickets, including bulk changes.
+  - **Keyboard shortcuts**:
+    - `N`: new ticket
+    - `V`: switch views
+    - `J`/`K`: next or previous ticket
+    - `Delete`: delete the open ticket
+    - `F5`: refresh
+    - `?`: list all shortcuts
+  - Each project's view mode, collapsed columns, and list sorting and grouping are remembered between sessions.
 - Fetch, pull and push run in background threads, so the UI never freezes. Results go to the **Activity** panel, and errors appear in a dialog.
 
 The app runs the `git` CLI you already have installed, so your existing credentials, SSH keys and config are used. `git` must be on `PATH`.
@@ -26,7 +42,7 @@ cargo run --release
 cargo test
 ```
 
-The test creates a throwaway repository in the temp directory and runs every git operation the app uses.
+The git tests create a throwaway repository in the temp directory and run every git operation the app uses. The board tests use an in-memory database. `large_board_renders_in_both_views` renders a 1000-ticket board headlessly. Run `cargo test --release large_board -- --nocapture` to see its timings.
 
 ## Data
 
@@ -43,3 +59,8 @@ Project boards (columns, tickets, labels, checklists, comments, activity) are st
 | `src/git.rs` | Wrappers and output parsers for the git CLI, plus tests |
 | `src/store.rs` | Saving and loading projects and the repository list |
 | `src/db.rs` | SQLite storage for project boards, with schema migrations and tests |
+| `src/board.rs` | Board state, undo, shortcuts and the kanban view. Emits `BoardAction`s |
+| `src/ticket_list.rs` | List view: sorting, grouping, inline edits and bulk actions |
+| `src/ticket_panel.rs` | Ticket side panel |
+| `src/columns.rs` | Column menus, board settings and label management |
+| `src/filter.rs` | Search box and filter chips |

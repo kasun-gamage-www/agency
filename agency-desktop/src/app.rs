@@ -1,7 +1,7 @@
 //! The egui front end. Rendering code never mutates the workspace directly:
 //! it emits `Action`s, which are applied after the frame is laid out.
 
-use crate::board::{self, BoardAction, BoardView, GitRef};
+use crate::board::{self, BoardAction, BoardView, GitRef, ViewPrefs};
 use crate::db::{Db, LinkKind};
 use crate::git::{self, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
@@ -28,6 +28,7 @@ const BLUE: Color32 = Color32::from_rgb(0x4e, 0x9a, 0xf1);
 const MAGENTA: Color32 = Color32::from_rgb(0xc0, 0x5a, 0xd8);
 
 const SHOW_ACTIVITY_KEY: &str = "show_activity";
+const BOARD_PREFS_KEY: &str = "board_prefs";
 
 #[derive(Clone, PartialEq)]
 enum Selection {
@@ -260,6 +261,8 @@ pub struct AgencyApp {
     selection: Selection,
     repo_view: Option<RepoView>,
     board_view: Option<BoardView>,
+    /// View settings per project id, saved with the window state.
+    board_prefs: HashMap<String, ViewPrefs>,
     summaries: HashMap<PathBuf, Result<RepoStatus, String>>,
     loading: HashSet<PathBuf>,
     running: HashMap<PathBuf, usize>,
@@ -302,6 +305,7 @@ impl AgencyApp {
                 .storage
                 .and_then(|s| eframe::get_value(s, SHOW_ACTIVITY_KEY))
                 .unwrap_or(false),
+            board_prefs: cc.storage.and_then(|s| eframe::get_value(s, BOARD_PREFS_KEY)).unwrap_or_default(),
             new_project: None,
             rename_project: None,
             manage_project: None,
@@ -452,11 +456,22 @@ impl AgencyApp {
     /// Loads project `i`'s board into `board_view`, keeping view state such as collapsed
     /// columns when it is already the open board.
     fn open_board(&mut self, i: usize) {
+        let reopened = self
+            .board_view
+            .as_ref()
+            .is_some_and(|v| self.store.projects.get(i).is_some_and(|p| p.id == v.project_id));
+        if !reopened {
+            self.stash_board_prefs();
+        }
         let (Some(db), Some(project)) = (self.db.as_mut(), self.store.projects.get(i)) else { return };
-        let reopened = self.board_view.as_ref().is_some_and(|v| v.project_id == project.id);
         let result = match self.board_view.as_mut() {
             Some(view) if reopened => view.reload(db),
-            _ => BoardView::open(db, project).map(|view| self.board_view = Some(view)),
+            _ => BoardView::open(db, project).map(|mut view| {
+                if let Some(prefs) = self.board_prefs.get(&project.id) {
+                    view.set_prefs(prefs);
+                }
+                self.board_view = Some(view);
+            }),
         };
         if let Some(view) = self.board_view.as_mut() {
             view.repos = project.repos.clone();
@@ -466,6 +481,13 @@ impl AgencyApp {
             // Pick up branches and commits made since the board was last open.
             Ok(()) if !reopened => self.scan_board_refs(),
             Ok(()) => {}
+        }
+    }
+
+    /// Remembers how the open board is viewed, so it comes back that way next time.
+    fn stash_board_prefs(&mut self) {
+        if let Some(view) = &self.board_view {
+            self.board_prefs.insert(view.project_id.clone(), view.prefs());
         }
     }
 
@@ -620,6 +642,7 @@ impl AgencyApp {
                     if self.board_view.as_ref().is_some_and(|v| v.project_id == project.id) {
                         self.board_view = None;
                     }
+                    self.board_prefs.remove(&project.id);
                     self.selection = match self.selection.clone() {
                         Selection::Project(j) | Selection::Board(j) if j == i => Selection::None,
                         Selection::Project(j) if j > i => Selection::Project(j - 1),
@@ -1239,6 +1262,8 @@ impl AgencyApp {
 impl eframe::App for AgencyApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SHOW_ACTIVITY_KEY, &self.show_activity);
+        self.stash_board_prefs();
+        eframe::set_value(storage, BOARD_PREFS_KEY, &self.board_prefs);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

@@ -51,11 +51,15 @@ pub(crate) fn is_overdue(data: &BoardData, t: &Ticket) -> bool {
     !done && t.due_date.as_deref().is_some_and(|d| d < today().as_str())
 }
 
+pub(crate) fn focus_search(ctx: &egui::Context) {
+    ctx.memory_mut(|m| m.request_focus(Id::new(SEARCH_ID)));
+}
+
 /// The search box for the toolbar. Ctrl+F focuses it; Escape clears it.
 pub(crate) fn search_box(ui: &mut egui::Ui, filter: &mut Filter, acts: &mut Vec<BoardAction>) {
     let id = Id::new(SEARCH_ID);
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-        ui.memory_mut(|m| m.request_focus(id));
+        focus_search(ui.ctx());
     }
     let resp = ui.add(
         egui::TextEdit::singleline(&mut filter.query)
@@ -64,7 +68,9 @@ pub(crate) fn search_box(ui: &mut egui::Ui, filter: &mut Filter, acts: &mut Vec<
             .desired_width(220.0),
     );
     // egui drops focus on the frame Escape is pressed, so check `lost_focus`.
-    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) && !filter.query.is_empty() {
+    // Consumed so the board's own Escape (close the ticket panel) doesn't fire as well.
+    let escaped = resp.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if escaped && !filter.query.is_empty() {
         filter.query.clear();
         acts.push(BoardAction::Search(String::new()));
     } else if resp.changed() {
