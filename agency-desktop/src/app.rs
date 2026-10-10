@@ -1,6 +1,7 @@
 //! The egui front end. Rendering code never mutates the workspace directly:
 //! it emits `Action`s, which are applied after the frame is laid out.
 
+use crate::board::{self, BoardAction, BoardView};
 use crate::db::Db;
 use crate::git::{self, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
@@ -32,6 +33,7 @@ const SHOW_ACTIVITY_KEY: &str = "show_activity";
 enum Selection {
     None,
     Project(usize),
+    Board(usize),
     Repo(PathBuf),
 }
 
@@ -84,6 +86,8 @@ enum Action {
     RestartTerminal(PathBuf, usize),
     SelectTerminal(PathBuf, usize),
     Confirm(String, String, Box<Action>),
+    // Current project board
+    Board(BoardAction),
     // Current repository
     ReloadRepo,
     LoadLog,
@@ -253,6 +257,7 @@ pub struct AgencyApp {
     db: Option<Db>,
     selection: Selection,
     repo_view: Option<RepoView>,
+    board_view: Option<BoardView>,
     summaries: HashMap<PathBuf, Result<RepoStatus, String>>,
     loading: HashSet<PathBuf>,
     running: HashMap<PathBuf, usize>,
@@ -282,6 +287,7 @@ impl AgencyApp {
             db,
             selection: Selection::None,
             repo_view: None,
+            board_view: None,
             summaries: HashMap::new(),
             loading: HashSet::new(),
             running: HashMap::new(),
@@ -426,9 +432,30 @@ impl AgencyApp {
                     self.refresh_summary(r);
                 }
             }
+            Selection::Board(i) => self.open_board(*i),
             Selection::None => {}
         }
         self.selection = sel;
+    }
+
+    /// Loads project `i`'s board into `board_view`, keeping view state such as collapsed
+    /// columns when it is already the open board.
+    fn open_board(&mut self, i: usize) {
+        let (Some(db), Some(project)) = (self.db.as_mut(), self.store.projects.get(i)) else { return };
+        let result = match self.board_view.as_mut() {
+            Some(view) if view.project_id == project.id => view.reload(db),
+            _ => BoardView::open(db, project).map(|view| self.board_view = Some(view)),
+        };
+        if let Err(e) = result {
+            self.report_error(format!("Could not load the board: {e}"));
+        }
+    }
+
+    fn handle_board_action(&mut self, action: BoardAction) {
+        let (Some(db), Some(view)) = (self.db.as_mut(), self.board_view.as_mut()) else { return };
+        if let Err(e) = view.apply(db, action) {
+            self.report_error(e.to_string());
+        }
     }
 
     fn add_repos(&mut self, dirs: Vec<PathBuf>, project: Option<usize>) {
@@ -514,9 +541,13 @@ impl AgencyApp {
                     if let Some(Err(e)) = self.db.as_mut().map(|db| db.delete_board_for_project(&project.id)) {
                         self.report_error(format!("Could not delete the board for {}: {e}", project.name));
                     }
+                    if self.board_view.as_ref().is_some_and(|v| v.project_id == project.id) {
+                        self.board_view = None;
+                    }
                     self.selection = match self.selection.clone() {
-                        Selection::Project(j) if j == i => Selection::None,
+                        Selection::Project(j) | Selection::Board(j) if j == i => Selection::None,
                         Selection::Project(j) if j > i => Selection::Project(j - 1),
+                        Selection::Board(j) if j > i => Selection::Board(j - 1),
                         other => other,
                     };
                     self.manage_project = None;
@@ -571,6 +602,10 @@ impl AgencyApp {
                 }
             }
             Action::Confirm(title, msg, action) => self.confirm = Some((title, msg, *action)),
+            Action::Board(BoardAction::Confirm { title, message, then }) => {
+                self.confirm = Some((title, message, Action::Board(*then)));
+            }
+            Action::Board(action) => self.handle_board_action(action),
             other => self.handle_repo_action(other),
         }
     }
@@ -824,9 +859,10 @@ impl AgencyApp {
                 .id_salt(("project", i))
                 .default_open(true)
                 .show(ui, |ui| {
-                    let sel = self.selection == Selection::Project(i);
-                    if ui.selectable_label(sel, "Overview").clicked() {
-                        acts.push(Action::Select(Selection::Project(i)));
+                    for (sel, label) in [(Selection::Project(i), "Overview"), (Selection::Board(i), "Board")] {
+                        if ui.selectable_label(self.selection == sel, label).clicked() {
+                            acts.push(Action::Select(sel));
+                        }
                     }
                     for repo in &project.repos {
                         self.repo_entry(ui, repo, Some(i), acts);
@@ -871,12 +907,46 @@ impl AgencyApp {
         });
     }
 
-    fn project_overview(&self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
+    /// Project name with the Overview | Board switcher shared by both project pages.
+    fn project_header(&self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
         let Some(project) = self.store.projects.get(i) else { return };
         ui.horizontal(|ui| {
             ui.heading(&project.name);
             ui.weak(format!("{} repositories", project.repos.len()));
+            ui.separator();
+            for (sel, label) in [(Selection::Project(i), "Overview"), (Selection::Board(i), "Board")] {
+                if ui.selectable_label(self.selection == sel, label).clicked() && self.selection != sel {
+                    acts.push(Action::Select(sel));
+                }
+            }
         });
+    }
+
+    fn project_board(&mut self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
+        self.project_header(ui, i, acts);
+        ui.separator();
+        let current = self.store.projects.get(i).map(|p| p.id.as_str());
+        match self.board_view.as_mut().filter(|v| Some(v.project_id.as_str()) == current) {
+            Some(view) => {
+                let mut board_acts = Vec::new();
+                board::board_ui(ui, view, &mut board_acts);
+                acts.extend(board_acts.into_iter().map(Action::Board));
+            }
+            None if self.db.is_none() => {
+                ui.label("Boards are unavailable because the board database could not be opened.");
+            }
+            None => {
+                ui.label("The board could not be loaded.");
+                if ui.button("Try again").clicked() {
+                    acts.push(Action::Select(Selection::Board(i)));
+                }
+            }
+        }
+    }
+
+    fn project_overview(&self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
+        let Some(project) = self.store.projects.get(i) else { return };
+        self.project_header(ui, i, acts);
         ui.horizontal(|ui| {
             for op in [RemoteOp::Fetch, RemoteOp::Pull, RemoteOp::Push] {
                 if ui.button(format!("{} all", op.label())).clicked() {
@@ -1110,6 +1180,7 @@ impl eframe::App for AgencyApp {
         egui::CentralPanel::default().show(ctx, |ui| match self.selection.clone() {
             Selection::None => self.welcome(ui, &mut acts),
             Selection::Project(i) => self.project_overview(ui, i, &mut acts),
+            Selection::Board(i) => self.project_board(ui, i, &mut acts),
             Selection::Repo(_) => {
                 if let Some(view) = self.repo_view.as_mut() {
                     let busy = self.running.get(&view.path).copied().unwrap_or(0) > 0;
