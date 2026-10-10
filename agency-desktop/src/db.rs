@@ -5,8 +5,8 @@
 //! Callers keep a board in memory and write each change through here, so nothing in
 //! this module should be called once per frame.
 
-// Column management, label editing, checklist reordering and git links are used by the
-// board UI in later phases; remove this once they are wired up.
+// Search, label editing, checklist reordering and git links are used by the board UI in
+// later phases; remove this once they are wired up.
 #![allow(dead_code)]
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};

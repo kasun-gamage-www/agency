@@ -2,6 +2,7 @@
 //! of the UI, rendering never writes to the database; it emits `BoardAction`s, which the
 //! app applies through `BoardView::apply` after the frame.
 
+use crate::columns::{self, ColumnsUi};
 use crate::db::{self, BoardData, ChecklistItem, Column, Db, Priority, Ticket, TicketDetail, TicketKind};
 use crate::store::Project;
 use crate::ticket_list::{self, ListState};
@@ -27,6 +28,12 @@ pub enum BoardAction {
     MoveTicket { ticket: i64, column: i64, before: Option<i64> },
     /// Places the column just left of `before`, or at the right end when `None`.
     MoveColumn { column: i64, before: Option<i64> },
+    CreateColumn { name: String, color: u32 },
+    /// Saves name, colour, WIP limit, done flag and archived flag.
+    UpdateColumn(Column),
+    /// Deletes a column, first moving its tickets to `move_to`.
+    DeleteColumn { column: i64, move_to: Option<i64> },
+    SetKeyPrefix(String),
     /// Saves the editable fields (title, description, type, priority, assignee,
     /// estimate, due date, archived).
     UpdateTicket(Ticket),
@@ -95,6 +102,7 @@ pub struct BoardView {
     undo: Vec<Undo>,
     mode: ViewMode,
     pub(crate) list: ListState,
+    columns_ui: ColumnsUi,
 }
 
 impl BoardView {
@@ -110,6 +118,7 @@ impl BoardView {
             undo: Vec::new(),
             mode: ViewMode::Board,
             list: ListState::default(),
+            columns_ui: ColumnsUi::default(),
         })
     }
 
@@ -181,6 +190,15 @@ impl BoardView {
                     .unwrap_or(usize::MAX);
                 db.move_column(column, index)?;
             }
+            BoardAction::CreateColumn { name, color } => {
+                db.create_column(self.data.board.id, &name, color)?;
+            }
+            BoardAction::UpdateColumn(column) => db.update_column(&column)?,
+            BoardAction::DeleteColumn { column, move_to } => {
+                db.delete_column(column, move_to)?;
+                self.collapsed.remove(&column);
+            }
+            BoardAction::SetKeyPrefix(prefix) => db.set_key_prefix(self.data.board.id, &prefix)?,
             BoardAction::UpdateTicket(ticket) => {
                 if let Some(previous) = self.ticket(ticket.id).cloned() {
                     if !db::describe_changes(&previous, &ticket).is_empty() {
@@ -255,6 +273,11 @@ impl BoardView {
         self.undo.push(undo);
     }
 
+    /// False for archived columns, whose tickets are hidden with them.
+    pub(crate) fn column_visible(&self, id: i64) -> bool {
+        self.data.columns.iter().any(|c| c.id == id && !c.archived)
+    }
+
     pub(crate) fn ticket(&self, id: i64) -> Option<&Ticket> {
         self.data.tickets.iter().find(|t| t.id == id)
     }
@@ -309,6 +332,7 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
             .min_width(320.0)
             .show_inside(ui, |ui| ticket_panel::panel_ui(ui, editor, &view.data, acts));
     }
+    columns::windows(ui.ctx(), &mut view.columns_ui, &view.data, acts);
 
     if view.mode == ViewMode::List {
         ticket_list::list_ui(ui, view, acts);
@@ -326,6 +350,7 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
                 let rect = column_ui(ui, view, column, height, acts);
                 column_rects.push((column.id, rect));
             }
+            columns::add_column(ui, &mut view.columns_ui, &view.data, COLUMN_WIDTH - 40.0, acts);
         });
     });
 
@@ -333,7 +358,7 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
 }
 
 fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
-    let open_tickets = view.data.tickets.iter().filter(|t| !t.archived).count();
+    let open_tickets = view.data.tickets.iter().filter(|t| !t.archived && view.column_visible(t.column_id)).count();
     let archived: Vec<&Ticket> = view.data.tickets.iter().filter(|t| t.archived).collect();
     ui.horizontal(|ui| {
         ui.selectable_value(&mut view.mode, ViewMode::Board, "▦ Board");
@@ -352,6 +377,9 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
         }
         if ui.button("Refresh").clicked() {
             acts.push(BoardAction::Reload);
+        }
+        if ui.button("⚙ Settings").on_hover_text("Columns, WIP limits and ticket keys").clicked() {
+            view.columns_ui.open_settings();
         }
         ui.separator();
         ui.weak(format!("{open_tickets} tickets"));
@@ -415,7 +443,7 @@ fn column_ui(
                     header_rect = collapsed_header(ui, view, column, count, over_limit, color);
                     return;
                 }
-                header_rect = column_header(ui, view, column, count, over_limit, color);
+                header_rect = column_header(ui, view, column, count, over_limit, color, acts);
                 ui.add_space(4.0);
 
                 let list_height = (ui.available_height() - 34.0).max(60.0);
@@ -442,7 +470,10 @@ fn column_ui(
         .inner
         .response;
 
-    column_drag_source(ui, column, header_rect);
+    // While renaming, drags in the header must select text instead of moving the column.
+    if !view.columns_ui.is_renaming(column.id) {
+        column_drag_source(ui, column, header_rect);
+    }
     ticket_drop(ui, column.id, response.rect, &card_rects, acts);
     response.rect
 }
@@ -454,11 +485,12 @@ fn column_header(
     count: usize,
     over_limit: bool,
     color: Color32,
+    acts: &mut Vec<BoardAction>,
 ) -> Rect {
     ui.horizontal(|ui| {
         let (bar, _) = ui.allocate_exact_size(egui::vec2(4.0, 16.0), Sense::hover());
         ui.painter().rect_filled(bar, CornerRadius::same(2), color);
-        ui.label(RichText::new(&column.name).strong());
+        columns::header_name(ui, &mut view.columns_ui, column, acts);
         let count_text = match column.wip_limit {
             Some(limit) => format!("{count} / {limit}"),
             None => count.to_string(),
@@ -472,6 +504,9 @@ fn column_header(
             ui.weak("✔").on_hover_text("Tickets here count as done");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button("⋯", |ui| columns::column_menu(ui, &mut view.columns_ui, &view.data, column, acts))
+                .response
+                .on_hover_text("Column options");
             if ui.small_button("◀").on_hover_text("Collapse column").clicked() {
                 view.collapsed.insert(column.id);
             }
@@ -832,6 +867,37 @@ mod tests {
         let done = view.data.columns[3].id;
         view.apply(&mut db, BoardAction::MoveColumn { column: done, before: Some(todo) }).unwrap();
         assert_eq!(view.data.columns[0].name, "Done");
+    }
+
+    #[test]
+    fn column_management_actions() {
+        let mut db = Db::open_in_memory().unwrap();
+        let project = Project::new("Demo".into());
+        let mut view = BoardView::open(&mut db, &project).unwrap();
+        let review = view.data.columns[2].clone();
+        view.apply(&mut db, BoardAction::CreateTicket { column: review.id, title: "r".into() }).unwrap();
+
+        view.apply(&mut db, BoardAction::CreateColumn { name: "Blocked".into(), color: db::PALETTE[5] }).unwrap();
+        assert_eq!(view.data.columns.last().unwrap().name, "Blocked");
+
+        let renamed = Column { name: "QA".into(), wip_limit: Some(2), ..review.clone() };
+        view.apply(&mut db, BoardAction::UpdateColumn(renamed)).unwrap();
+        assert_eq!((view.data.columns[2].name.as_str(), view.data.columns[2].wip_limit), ("QA", Some(2)));
+
+        // Archiving hides the column and, with it, its tickets.
+        let archived = Column { archived: true, ..view.data.columns[2].clone() };
+        view.apply(&mut db, BoardAction::UpdateColumn(archived)).unwrap();
+        let r = view.data.tickets[0].clone();
+        assert!(!view.column_visible(r.column_id));
+
+        // Deleting moves its tickets.
+        let todo = view.data.columns[0].id;
+        view.apply(&mut db, BoardAction::DeleteColumn { column: review.id, move_to: Some(todo) }).unwrap();
+        assert_eq!(view.ticket(r.id).unwrap().column_id, todo);
+        assert!(view.data.columns.iter().all(|c| c.id != review.id));
+
+        view.apply(&mut db, BoardAction::SetKeyPrefix("dem".into())).unwrap();
+        assert_eq!(view.ticket(r.id).unwrap().key, "DEM-1");
     }
 
     #[test]

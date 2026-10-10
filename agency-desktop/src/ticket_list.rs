@@ -332,7 +332,7 @@ fn controls(ui: &mut egui::Ui, data: &BoardData, state: &mut ListState) {
             state.sort = SortBy::Board;
             state.descending = false;
         }
-        let archived = data.tickets.iter().filter(|t| t.archived).count();
+        let archived = data.tickets.iter().filter(|t| hidden(data, t)).count();
         if archived > 0 {
             ui.checkbox(&mut state.show_archived, format!("Show archived ({archived})"));
         }
@@ -432,7 +432,7 @@ fn bulk_bar(ui: &mut egui::Ui, data: &BoardData, state: &mut ListState, acts: &m
 // ---------------------------------------------------------------- rows
 
 fn build_rows<'a>(data: &'a BoardData, state: &ListState) -> Vec<Row<'a>> {
-    let mut tickets: Vec<&Ticket> = data.tickets.iter().filter(|t| state.show_archived || !t.archived).collect();
+    let mut tickets: Vec<&Ticket> = data.tickets.iter().filter(|t| state.show_archived || !hidden(data, t)).collect();
     tickets.sort_by(|a, b| {
         let order = compare(data, state.sort, a, b);
         if state.descending { order.reverse() } else { order }
@@ -446,9 +446,12 @@ fn build_rows<'a>(data: &'a BoardData, state: &ListState) -> Vec<Row<'a>> {
         GroupBy::Status => data
             .columns
             .iter()
-            .filter(|c| !c.archived)
+            .filter(|c| state.show_archived || !c.archived)
             .enumerate()
-            .map(|(i, c)| (i as i64, format!("s{}", c.id), c.name.clone(), Some(rgb(c.color))))
+            .map(|(i, c)| {
+                let label = if c.archived { format!("{} (archived)", c.name) } else { c.name.clone() };
+                (i as i64, format!("s{}", c.id), label, Some(rgb(c.color)))
+            })
             .collect(),
         GroupBy::Priority => Priority::ALL
             .iter()
@@ -476,7 +479,7 @@ fn build_rows<'a>(data: &'a BoardData, state: &ListState) -> Vec<Row<'a>> {
 
     let mut rows = Vec::new();
     for (_, key, label, color) in groups {
-        let members: Vec<&Ticket> = tickets.iter().copied().filter(|t| group_key(data, state.group, t) == key).collect();
+        let members: Vec<&Ticket> = tickets.iter().copied().filter(|t| group_key(state.group, t) == key).collect();
         // Every status column is listed so empty ones stay visible; other groupings hide empty groups.
         if members.is_empty() && state.group != GroupBy::Status {
             continue;
@@ -490,14 +493,9 @@ fn build_rows<'a>(data: &'a BoardData, state: &ListState) -> Vec<Row<'a>> {
     rows
 }
 
-fn group_key(data: &BoardData, group: GroupBy, t: &Ticket) -> String {
+fn group_key(group: GroupBy, t: &Ticket) -> String {
     match group {
-        GroupBy::Status => {
-            // Tickets in an archived column fall under the first visible column.
-            let visible = data.columns.iter().any(|c| c.id == t.column_id && !c.archived);
-            let id = if visible { t.column_id } else { data.columns.iter().find(|c| !c.archived).map_or(0, |c| c.id) };
-            format!("s{id}")
-        }
+        GroupBy::Status => format!("s{}", t.column_id),
         GroupBy::Priority => format!("p{}", t.priority.as_str()),
         GroupBy::Type => format!("k{}", t.kind.as_str()),
         GroupBy::Assignee => format!("a{}", t.assignee),
@@ -525,6 +523,11 @@ fn compare(data: &BoardData, sort: SortBy, a: &Ticket, b: &Ticket) -> Ordering {
         SortBy::Updated => a.updated_at.cmp(&b.updated_at),
     };
     order.then(a.number.cmp(&b.number))
+}
+
+/// Archived tickets, and every ticket in an archived column.
+fn hidden(data: &BoardData, t: &Ticket) -> bool {
+    t.archived || !data.columns.iter().any(|c| c.id == t.column_id && !c.archived)
 }
 
 fn toggle(set: &mut BTreeSet<i64>, id: i64) {
@@ -573,6 +576,20 @@ mod tests {
             shape(&rows),
             ["[To Do 2]", "a-todo", "c-todo", "[In Progress 1]", "b-doing", "[Review 0]", "[Done 0]"]
         );
+    }
+
+    #[test]
+    fn archived_columns_hide_their_tickets_unless_shown() {
+        let (mut db, mut data) = sample();
+        let mut doing = data.columns[1].clone();
+        doing.archived = true;
+        db.update_column(&doing).unwrap();
+        data = db.load_board(data.board.id).unwrap();
+
+        let mut state = ListState::default();
+        assert_eq!(shape(&build_rows(&data, &state)), ["[To Do 2]", "a-todo", "c-todo", "[Review 0]", "[Done 0]"]);
+        state.show_archived = true;
+        assert!(shape(&build_rows(&data, &state)).contains(&"[In Progress (archived) 1]".to_string()));
     }
 
     #[test]
