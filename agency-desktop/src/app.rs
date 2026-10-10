@@ -3,6 +3,7 @@
 
 use crate::git::{self, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
+use crate::terminal::{self, Terminal};
 use eframe::egui::{
     self, text::LayoutJob, Color32, FontId, RichText, Sense, TextFormat, TextStyle, TextWrapMode,
 };
@@ -24,6 +25,8 @@ const YELLOW: Color32 = Color32::from_rgb(0xd8, 0xa6, 0x2a);
 const BLUE: Color32 = Color32::from_rgb(0x4e, 0x9a, 0xf1);
 const MAGENTA: Color32 = Color32::from_rgb(0xc0, 0x5a, 0xd8);
 
+const SHOW_ACTIVITY_KEY: &str = "show_activity";
+
 #[derive(Clone, PartialEq)]
 enum Selection {
     None,
@@ -36,6 +39,7 @@ enum Tab {
     History,
     Changes,
     Branches,
+    Terminal,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +77,11 @@ enum Action {
     RemoteAll(usize, RemoteOp),
     RefreshSummaries(Vec<PathBuf>),
     OpenFolder(PathBuf),
+    OpenTerminal(PathBuf),
+    NewTerminal(PathBuf),
+    CloseTerminal(PathBuf, usize),
+    RestartTerminal(PathBuf, usize),
+    SelectTerminal(PathBuf, usize),
     Confirm(String, String, Box<Action>),
     // Current repository
     ReloadRepo,
@@ -219,6 +228,24 @@ impl RepoView {
     }
 }
 
+/// The terminals open in one repository. They live outside `RepoView` so they
+/// keep running while another repository is selected.
+#[derive(Default)]
+struct TermSet {
+    tabs: Vec<Terminal>,
+    active: usize,
+}
+
+impl TermSet {
+    fn alive(&self) -> usize {
+        self.tabs.iter().filter(|t| t.is_alive()).count()
+    }
+
+    fn has_unseen_output(&self) -> bool {
+        self.tabs.iter().any(Terminal::has_unseen_output)
+    }
+}
+
 pub struct AgencyApp {
     store: Store,
     selection: Selection,
@@ -226,6 +253,7 @@ pub struct AgencyApp {
     summaries: HashMap<PathBuf, Result<RepoStatus, String>>,
     loading: HashSet<PathBuf>,
     running: HashMap<PathBuf, usize>,
+    terminals: HashMap<PathBuf, TermSet>,
     tx: Sender<TaskMsg>,
     rx: Receiver<TaskMsg>,
     ctx: egui::Context,
@@ -248,11 +276,15 @@ impl AgencyApp {
             summaries: HashMap::new(),
             loading: HashSet::new(),
             running: HashMap::new(),
+            terminals: HashMap::new(),
             tx,
             rx,
             ctx: cc.egui_ctx.clone(),
             activity: Vec::new(),
-            show_activity: false,
+            show_activity: cc
+                .storage
+                .and_then(|s| eframe::get_value(s, SHOW_ACTIVITY_KEY))
+                .unwrap_or(false),
             new_project: None,
             rename_project: None,
             manage_project: None,
@@ -328,6 +360,17 @@ impl AgencyApp {
         });
     }
 
+    fn spawn_terminal(&mut self, repo: &Path) {
+        match Terminal::spawn(repo, self.ctx.clone()) {
+            Ok(t) => {
+                let set = self.terminals.entry(repo.to_path_buf()).or_default();
+                set.tabs.push(t);
+                set.active = set.tabs.len() - 1;
+            }
+            Err(e) => self.report_error(format!("Could not open a terminal in {}:\n{e}", repo_name(repo))),
+        }
+    }
+
     fn poll_tasks(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -357,7 +400,11 @@ impl AgencyApp {
         match &sel {
             Selection::Repo(path) => {
                 if self.repo_view.as_ref().map(|v| &v.path) != Some(path) {
-                    self.repo_view = Some(RepoView::new(path.clone()));
+                    let mut view = RepoView::new(path.clone());
+                    if self.terminals.get(path).is_some_and(|t| !t.tabs.is_empty()) {
+                        view.tab = Tab::Terminal;
+                    }
+                    self.repo_view = Some(view);
                 }
                 self.refresh_summary(path.clone());
             }
@@ -425,6 +472,7 @@ impl AgencyApp {
             Action::RemoveRepo(path) => {
                 self.store.remove_repo(&path);
                 self.summaries.remove(&path);
+                self.terminals.remove(&path);
                 if self.selection == Selection::Repo(path.clone()) {
                     self.selection = Selection::None;
                     self.repo_view = None;
@@ -473,6 +521,40 @@ impl AgencyApp {
                 }
             }
             Action::OpenFolder(path) => open_folder(&path),
+            Action::OpenTerminal(path) => {
+                self.select(Selection::Repo(path.clone()));
+                if let Some(view) = self.repo_view.as_mut() {
+                    view.tab = Tab::Terminal;
+                }
+                if self.terminals.get(&path).is_none_or(|t| t.tabs.is_empty()) {
+                    self.spawn_terminal(&path);
+                }
+            }
+            Action::NewTerminal(path) => self.spawn_terminal(&path),
+            Action::CloseTerminal(path, i) => {
+                if let Some(set) = self.terminals.get_mut(&path) {
+                    if i < set.tabs.len() {
+                        set.tabs.remove(i);
+                    }
+                    set.active = set.active.min(set.tabs.len().saturating_sub(1));
+                    if set.tabs.is_empty() {
+                        self.terminals.remove(&path);
+                    }
+                }
+            }
+            Action::RestartTerminal(path, i) => match Terminal::spawn(&path, self.ctx.clone()) {
+                Ok(t) => {
+                    if let Some(slot) = self.terminals.get_mut(&path).and_then(|s| s.tabs.get_mut(i)) {
+                        *slot = t;
+                    }
+                }
+                Err(e) => self.report_error(format!("Could not restart the terminal:\n{e}")),
+            },
+            Action::SelectTerminal(path, i) => {
+                if let Some(set) = self.terminals.get_mut(&path) {
+                    set.active = i.min(set.tabs.len().saturating_sub(1));
+                }
+            }
             Action::Confirm(title, msg, action) => self.confirm = Some((title, msg, *action)),
             other => self.handle_repo_action(other),
         }
@@ -551,6 +633,10 @@ impl AgencyApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy: usize = self.running.values().sum();
                 ui.toggle_value(&mut self.show_activity, format!("Activity ({})", self.activity.len()));
+                let terms: usize = self.terminals.values().map(TermSet::alive).sum();
+                if terms > 0 {
+                    ui.weak(format!(">_ {terms}")).on_hover_text(format!("{terms} open terminal(s)"));
+                }
                 if busy > 0 {
                     ui.label(format!("{busy} running"));
                     ui.spinner();
@@ -620,6 +706,10 @@ impl AgencyApp {
                     }
                 }
                 ui.separator();
+                if ui.button("Open terminal").clicked() {
+                    acts.push(Action::OpenTerminal(repo.to_path_buf()));
+                    ui.close_menu();
+                }
                 if ui.button("Open folder").clicked() {
                     acts.push(Action::OpenFolder(repo.to_path_buf()));
                     ui.close_menu();
@@ -643,6 +733,20 @@ impl AgencyApp {
             });
             if self.running.get(repo).copied().unwrap_or(0) > 0 {
                 ui.spinner();
+            }
+            if let Some(set) = self.terminals.get(repo).filter(|s| !s.tabs.is_empty()) {
+                let unseen = set.has_unseen_output();
+                let badge = if unseen { RichText::new(">_ ●").color(BLUE) } else { RichText::new(">_").weak() };
+                let hover = format!(
+                    "{} terminal(s), {} running{}",
+                    set.tabs.len(),
+                    set.alive(),
+                    if unseen { ", new output" } else { "" }
+                );
+                let resp = ui.add(egui::Label::new(badge.small().monospace()).sense(Sense::click()));
+                if resp.on_hover_text(hover).clicked() {
+                    acts.push(Action::OpenTerminal(repo.to_path_buf()));
+                }
             }
             ui.label(self.summary_text(repo));
         });
@@ -836,6 +940,9 @@ impl AgencyApp {
                                 acts.push(Action::Remote(repo.clone(), op));
                             }
                         }
+                        if ui.small_button("Terminal").clicked() {
+                            acts.push(Action::OpenTerminal(repo.clone()));
+                        }
                         if ui.small_button("Folder").clicked() {
                             acts.push(Action::OpenFolder(repo.clone()));
                         }
@@ -966,6 +1073,10 @@ impl AgencyApp {
 }
 
 impl eframe::App for AgencyApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, SHOW_ACTIVITY_KEY, &self.show_activity);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_tasks();
         let mut acts = Vec::new();
@@ -987,7 +1098,8 @@ impl eframe::App for AgencyApp {
             Selection::Repo(_) => {
                 if let Some(view) = self.repo_view.as_mut() {
                     let busy = self.running.get(&view.path).copied().unwrap_or(0) > 0;
-                    repo_ui(ui, view, busy, &mut acts);
+                    let terms = self.terminals.get_mut(&view.path);
+                    repo_ui(ui, view, terms, busy, &mut acts);
                 }
             }
         });
@@ -1001,7 +1113,7 @@ impl eframe::App for AgencyApp {
 
 // --------------------------------------------------------------- repo view
 
-fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, busy: bool, acts: &mut Vec<Action>) {
+fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, busy: bool, acts: &mut Vec<Action>) {
     let path = view.path.clone();
     egui::TopBottomPanel::top("repo_header").show_inside(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1042,6 +1154,14 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, busy: bool, acts: &mut Vec<Ac
             ui.selectable_value(&mut view.tab, Tab::History, "History");
             ui.selectable_value(&mut view.tab, Tab::Changes, format!("Changes ({changes})"));
             ui.selectable_value(&mut view.tab, Tab::Branches, format!("Branches ({})", view.branches.len()));
+            let n = terms.as_ref().map_or(0, |t| t.tabs.len());
+            let unseen = view.tab != Tab::Terminal && terms.as_ref().is_some_and(|t| t.has_unseen_output());
+            let label = match (n, unseen) {
+                (0, _) => "Terminal".to_string(),
+                (n, false) => format!("Terminal ({n})"),
+                (n, true) => format!("Terminal ({n}) ●"),
+            };
+            ui.selectable_value(&mut view.tab, Tab::Terminal, label);
         });
         ui.add_space(2.0);
     });
@@ -1049,7 +1169,71 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, busy: bool, acts: &mut Vec<Ac
         Tab::History => history_ui(ui, view, acts),
         Tab::Changes => changes_ui(ui, view, acts),
         Tab::Branches => branches_ui(ui, view, acts),
+        Tab::Terminal => terminal_tab_ui(ui, &path, terms, acts),
     }
+}
+
+fn terminal_tab_ui(ui: &mut egui::Ui, path: &Path, terms: Option<&mut TermSet>, acts: &mut Vec<Action>) {
+    let Some(set) = terms.filter(|s| !s.tabs.is_empty()) else {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.weak("No terminal open in this repository.");
+                ui.add_space(8.0);
+                if ui.button("Open PowerShell here").clicked() {
+                    acts.push(Action::NewTerminal(path.to_path_buf()));
+                }
+            });
+        });
+        return;
+    };
+    let active = set.active.min(set.tabs.len() - 1);
+    egui::TopBottomPanel::top("terminal_tabs").show_inside(ui, |ui| {
+        ui.horizontal(|ui| {
+            for (i, t) in set.tabs.iter().enumerate() {
+                let title = t.title().map(|s| shell_title(&s)).unwrap_or_else(|| "shell".to_string());
+                let mut label = format!("{}: {}", i + 1, truncate(&title, 28));
+                if !t.is_alive() {
+                    label.push_str(" (exited)");
+                } else if i != active && t.has_unseen_output() {
+                    label.push_str(" ●");
+                }
+                if ui.selectable_label(i == active, label).clicked() {
+                    acts.push(Action::SelectTerminal(path.to_path_buf(), i));
+                }
+                if ui.small_button("✕").on_hover_text("Close terminal").clicked() {
+                    let action = Action::CloseTerminal(path.to_path_buf(), i);
+                    acts.push(if t.is_alive() {
+                        Action::Confirm(
+                            "Close terminal".into(),
+                            "Close this terminal?\nAnything running in it will be stopped.".into(),
+                            Box::new(action),
+                        )
+                    } else {
+                        action
+                    });
+                }
+                ui.separator();
+            }
+            if ui.small_button("+").on_hover_text("New terminal").clicked() {
+                acts.push(Action::NewTerminal(path.to_path_buf()));
+            }
+            if !set.tabs[active].is_alive() && ui.button("Restart").clicked() {
+                acts.push(Action::RestartTerminal(path.to_path_buf(), active));
+            }
+        });
+    });
+    egui::CentralPanel::default().show_inside(ui, |ui| {
+        let term = &mut set.tabs[active];
+        terminal::terminal_ui(ui, term);
+        term.mark_seen();
+    });
+}
+
+/// Shortens a window title like `C:\Windows\...\powershell.exe` to its last component.
+fn shell_title(title: &str) -> String {
+    let t = title.trim();
+    t.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(t).to_string()
 }
 
 fn history_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {

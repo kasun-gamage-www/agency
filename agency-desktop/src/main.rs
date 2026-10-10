@@ -3,11 +3,14 @@
 mod app;
 mod git;
 mod store;
+mod terminal;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Agency Desktop")
+            // Window geometry and egui layout are saved to %APPDATA%\agency-desktop\data\app.ron.
+            .with_app_id("agency-desktop")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
