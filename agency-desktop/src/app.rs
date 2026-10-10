@@ -648,66 +648,90 @@ impl AgencyApp {
         });
     }
 
+    /// A collapsible sidebar section: toggle arrow, clickable heading and a "+" button.
+    fn sidebar_section(
+        ui: &mut egui::Ui,
+        id: &str,
+        title: &str,
+        add_hint: &str,
+        add_action: Action,
+        acts: &mut Vec<Action>,
+        add_body: impl FnOnce(&mut egui::Ui, &mut Vec<Action>),
+    ) {
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            ui.make_persistent_id(("sidebar_section", id)),
+            true,
+        );
+        ui.horizontal(|ui| {
+            state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            let heading = egui::Label::new(RichText::new(title).heading()).sense(Sense::click());
+            if ui.add(heading).clicked() {
+                state.toggle(ui);
+            }
+            if ui.small_button("+").on_hover_text(add_hint).clicked() {
+                acts.push(add_action);
+            }
+        });
+        state.show_body_unindented(ui, |ui| add_body(ui, acts));
+    }
+
     fn sidebar(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Projects");
-                if ui.small_button("+").on_hover_text("New project").clicked() {
-                    acts.push(Action::OpenNewProject);
-                }
+            Self::sidebar_section(ui, "projects", "Projects", "New project", Action::OpenNewProject, acts, |ui, acts| {
+                self.project_list(ui, acts);
             });
-            if self.store.projects.is_empty() {
-                ui.weak("No projects yet.");
-            }
-            for (i, project) in self.store.projects.iter().enumerate() {
-                let title = format!("{}  ({})", project.name, project.repos.len());
-                egui::CollapsingHeader::new(RichText::new(title).strong())
-                    .id_salt(("project", i))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        let sel = self.selection == Selection::Project(i);
-                        if ui.selectable_label(sel, "Overview").clicked() {
-                            acts.push(Action::Select(Selection::Project(i)));
-                        }
-                        for repo in &project.repos {
-                            self.repo_entry(ui, repo, Some(i), acts);
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Repos…").on_hover_text("Choose repositories").clicked() {
-                                acts.push(Action::OpenManage(i));
-                            }
-                            if ui.small_button("Rename").clicked() {
-                                acts.push(Action::OpenRename(i));
-                            }
-                            if ui.small_button("Delete").clicked() {
-                                acts.push(Action::Confirm(
-                                    "Delete project".into(),
-                                    format!(
-                                        "Delete project \"{}\"?\nIts repositories stay in the workspace.",
-                                        project.name
-                                    ),
-                                    Box::new(Action::DeleteProject(i)),
-                                ));
-                            }
-                        });
-                    });
-            }
 
             ui.add_space(8.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.heading("Repositories");
-                if ui.small_button("+").on_hover_text("Add repository").clicked() {
-                    acts.push(Action::AddRepos(None));
+            Self::sidebar_section(ui, "repos", "Repositories", "Add repository", Action::AddRepos(None), acts, |ui, acts| {
+                if self.store.repos.is_empty() {
+                    ui.weak("Add a repository to get started.");
+                }
+                for repo in &self.store.repos {
+                    self.repo_entry(ui, repo, None, acts);
                 }
             });
-            if self.store.repos.is_empty() {
-                ui.weak("Add a repository to get started.");
-            }
-            for repo in &self.store.repos {
-                self.repo_entry(ui, repo, None, acts);
-            }
         });
+    }
+
+    fn project_list(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        if self.store.projects.is_empty() {
+            ui.weak("No projects yet.");
+        }
+        for (i, project) in self.store.projects.iter().enumerate() {
+            let title = format!("{}  ({})", project.name, project.repos.len());
+            egui::CollapsingHeader::new(RichText::new(title).strong())
+                .id_salt(("project", i))
+                .default_open(true)
+                .show(ui, |ui| {
+                    let sel = self.selection == Selection::Project(i);
+                    if ui.selectable_label(sel, "Overview").clicked() {
+                        acts.push(Action::Select(Selection::Project(i)));
+                    }
+                    for repo in &project.repos {
+                        self.repo_entry(ui, repo, Some(i), acts);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Repos…").on_hover_text("Choose repositories").clicked() {
+                            acts.push(Action::OpenManage(i));
+                        }
+                        if ui.small_button("Rename").clicked() {
+                            acts.push(Action::OpenRename(i));
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            acts.push(Action::Confirm(
+                                "Delete project".into(),
+                                format!(
+                                    "Delete project \"{}\"?\nIts repositories stay in the workspace.",
+                                    project.name
+                                ),
+                                Box::new(Action::DeleteProject(i)),
+                            ));
+                        }
+                    });
+                });
+        }
     }
 
     fn welcome(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
