@@ -1,6 +1,7 @@
 //! The egui front end. Rendering code never mutates the workspace directly:
 //! it emits `Action`s, which are applied after the frame is laid out.
 
+use crate::db::Db;
 use crate::git::{self, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
@@ -248,6 +249,8 @@ impl TermSet {
 
 pub struct AgencyApp {
     store: Store,
+    /// Board storage; `None` if the database could not be opened (the error is shown at startup).
+    db: Option<Db>,
     selection: Selection,
     repo_view: Option<RepoView>,
     summaries: HashMap<PathBuf, Result<RepoStatus, String>>,
@@ -269,8 +272,14 @@ pub struct AgencyApp {
 impl AgencyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = channel();
+        let (store, load_error) = Store::load();
+        let (db, db_error) = match Db::open() {
+            Ok(db) => (Some(db), None),
+            Err(e) => (None, Some(format!("Could not open the board database; boards are unavailable:\n{e}"))),
+        };
         let mut app = Self {
-            store: Store::load(),
+            store,
+            db,
             selection: Selection::None,
             repo_view: None,
             summaries: HashMap::new(),
@@ -295,6 +304,9 @@ impl AgencyApp {
             app.error = Some(
                 "Could not run `git`. Install Git and make sure it is on your PATH.".to_string(),
             );
+        }
+        for msg in [load_error, db_error].into_iter().flatten() {
+            app.report_error(msg);
         }
         for repo in app.store.repos.clone() {
             app.refresh_summary(repo);
@@ -484,7 +496,7 @@ impl AgencyApp {
                 self.save();
             }
             Action::CreateProject(name) => {
-                self.store.projects.push(Project { name, repos: Vec::new() });
+                self.store.projects.push(Project::new(name));
                 let i = self.store.projects.len() - 1;
                 self.save();
                 self.select(Selection::Project(i));
@@ -498,7 +510,10 @@ impl AgencyApp {
             }
             Action::DeleteProject(i) => {
                 if i < self.store.projects.len() {
-                    self.store.projects.remove(i);
+                    let project = self.store.projects.remove(i);
+                    if let Some(Err(e)) = self.db.as_mut().map(|db| db.delete_board_for_project(&project.id)) {
+                        self.report_error(format!("Could not delete the board for {}: {e}", project.name));
+                    }
                     self.selection = match self.selection.clone() {
                         Selection::Project(j) if j == i => Selection::None,
                         Selection::Project(j) if j > i => Selection::Project(j - 1),

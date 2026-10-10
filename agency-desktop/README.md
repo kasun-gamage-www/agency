@@ -30,7 +30,9 @@ The test creates a throwaway repository in the temp directory and runs every git
 
 ## Data
 
-Projects and the repository list are saved to `%APPDATA%\agency-desktop\workspace.json` on Windows (`~/.config/agency-desktop/` on Linux, `~/Library/Application Support/agency-desktop/` on macOS).
+Projects and the repository list are saved to `%APPDATA%\agency-desktop\workspace.json` on Windows (`~/.config/agency-desktop/` on Linux, `~/Library/Application Support/agency-desktop/` on macOS). Saves are atomic. If the file cannot be read, a copy is kept as `workspace.json.corrupt-<timestamp>` before the app starts with an empty workspace.
+
+Project boards (columns, tickets, labels, checklists, comments, activity) are stored in a SQLite database, `agency.db`, in the same folder. Its schema is upgraded automatically on start.
 
 ## Layout
 
@@ -40,3 +42,4 @@ Projects and the repository list are saved to `%APPDATA%\agency-desktop\workspac
 | `src/app.rs` | UI. Widgets emit `Action`s, which are applied after each frame |
 | `src/git.rs` | Wrappers and output parsers for the git CLI, plus tests |
 | `src/store.rs` | Saving and loading projects and the repository list |
+| `src/db.rs` | SQLite storage for project boards, with schema migrations and tests |
