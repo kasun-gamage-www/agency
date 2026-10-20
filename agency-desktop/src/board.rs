@@ -7,6 +7,7 @@ use crate::db::{
     self, BoardData, ChecklistItem, Column, Db, Label, LinkKind, Priority, Ticket, TicketDetail, TicketKind,
 };
 use crate::filter::{self, Filter};
+use crate::theme::palette as pal;
 use crate::store::Project;
 use crate::ticket_list::{self, ListPrefs, ListState};
 use crate::ticket_panel::{self, Editor};
@@ -22,9 +23,6 @@ const COLUMN_WIDTH: f32 = 272.0;
 const COLLAPSED_WIDTH: f32 = 40.0;
 const CARD_GAP: f32 = 6.0;
 const UNDO_LIMIT: usize = 50;
-pub(crate) const RED: Color32 = Color32::from_rgb(0xe0, 0x55, 0x55);
-pub(crate) const YELLOW: Color32 = Color32::from_rgb(0xd8, 0xa6, 0x2a);
-const ACCENT: Color32 = Color32::from_rgb(0x4e, 0x9a, 0xf1);
 
 #[derive(Clone, Debug)]
 pub enum BoardAction {
@@ -663,7 +661,7 @@ fn column_ui(
     let color = rgb(column.color);
 
     let fill = ui.visuals().faint_bg_color;
-    let stroke = if over_limit { Stroke::new(1.0_f32, RED) } else { Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color) };
+    let stroke = if over_limit { Stroke::new(1.0_f32, pal().red) } else { Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color) };
     let frame = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
@@ -758,7 +756,7 @@ fn column_header(
             Some(limit) => format!("{count} / {limit}"),
             None => count.to_string(),
         };
-        let count_label = if over_limit { RichText::new(count_text).color(RED) } else { RichText::new(count_text).weak() };
+        let count_label = if over_limit { RichText::new(count_text).color(pal().red) } else { RichText::new(count_text).weak() };
         let resp = ui.label(count_label);
         if over_limit {
             resp.on_hover_text("Over the work-in-progress limit");
@@ -797,7 +795,7 @@ fn collapsed_header(
         let (bar, _) = ui.allocate_exact_size(egui::vec2(16.0, 4.0), Sense::hover());
         ui.painter().rect_filled(bar, CornerRadius::same(2), color);
         let count = RichText::new(count.to_string()).strong();
-        ui.label(if over_limit { count.color(RED) } else { count });
+        ui.label(if over_limit { count.color(pal().red) } else { count });
         // Letters stacked vertically stand in for rotated text.
         let initials: String = column.name.chars().take(12).map(|c| format!("{c}\n")).collect();
         ui.weak(initials.trim_end()).on_hover_text(&column.name);
@@ -869,7 +867,7 @@ fn ticket_card(
             ui.close_menu();
         }
         ui.separator();
-        if ui.button(RichText::new("Delete…").color(RED)).clicked() {
+        if ui.button(RichText::new("Delete…").color(pal().red)).clicked() {
             acts.push(confirm_delete(ticket));
             ui.close_menu();
         }
@@ -890,7 +888,7 @@ pub(crate) fn confirm_delete(ticket: &Ticket) -> BoardAction {
 
 fn card_body(ui: &mut egui::Ui, data: &BoardData, ticket: &Ticket, done: bool, selected: bool) {
     let visuals = ui.visuals();
-    let stroke = if selected { Stroke::new(2.0_f32, ACCENT) } else { visuals.widgets.noninteractive.bg_stroke };
+    let stroke = if selected { Stroke::new(2.0_f32, pal().blue) } else { visuals.widgets.noninteractive.bg_stroke };
     egui::Frame::new()
         .fill(visuals.window_fill)
         .stroke(stroke)
@@ -937,7 +935,7 @@ fn card_body(ui: &mut egui::Ui, data: &BoardData, ticket: &Ticket, done: bool, s
                     if let Some(due) = &ticket.due_date {
                         let overdue = !done && due.as_str() < today().as_str();
                         let text = RichText::new(format!("Due {due}")).small();
-                        ui.label(if overdue { text.color(RED) } else { text.weak() });
+                        ui.label(if overdue { text.color(pal().red) } else { text.weak() });
                     }
                     if let Some(points) = ticket.estimate {
                         ui.label(RichText::new(format!("{points} pt")).small().weak());
@@ -1005,7 +1003,7 @@ fn ticket_drop(ui: &mut egui::Ui, column: i64, rect: Rect, cards: &[(i64, Rect)]
     };
     let y = y.clamp(rect.top() + 4.0, rect.bottom() - 4.0);
     let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new("ticket_drop_line")));
-    painter.hline((rect.left() + 6.0)..=(rect.right() - 6.0), y, Stroke::new(2.0_f32, ACCENT));
+    painter.hline((rect.left() + 6.0)..=(rect.right() - 6.0), y, Stroke::new(2.0_f32, pal().blue));
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
 
     if ui.input(|i| i.pointer.any_released()) {
@@ -1052,7 +1050,7 @@ fn column_drop(ui: &mut egui::Ui, columns: &[(i64, Rect)], acts: &mut Vec<BoardA
     };
     let (top, bottom) = columns.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), (_, r)| (t.min(r.top()), b.max(r.bottom())));
     let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new("column_drop_line")));
-    painter.vline(x, top..=bottom, Stroke::new(3.0_f32, ACCENT));
+    painter.vline(x, top..=bottom, Stroke::new(3.0_f32, pal().blue));
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
 
     if ui.input(|i| i.pointer.any_released()) {
@@ -1078,19 +1076,19 @@ pub(crate) fn kind_icon(kind: TicketKind) -> &'static str {
 
 pub(crate) fn kind_color(kind: TicketKind) -> Color32 {
     match kind {
-        TicketKind::Task => Color32::from_rgb(0x4e, 0x9a, 0xf1),
-        TicketKind::Story => Color32::from_rgb(0x3f, 0xb9, 0x50),
-        TicketKind::Bug => RED,
-        TicketKind::Epic => Color32::from_rgb(0xc0, 0x5a, 0xd8),
+        TicketKind::Task => pal().blue,
+        TicketKind::Story => pal().green,
+        TicketKind::Bug => pal().red,
+        TicketKind::Epic => pal().magenta,
     }
 }
 
 pub(crate) fn priority_marker(p: Priority) -> (&'static str, Color32) {
     match p {
-        Priority::Low => ("⏷", Color32::from_rgb(0x5a, 0x9b, 0xe6)),
-        Priority::Medium => ("=", YELLOW),
-        Priority::High => ("⏶", Color32::from_rgb(0xe6, 0x82, 0x3c)),
-        Priority::Urgent => ("⏫", RED),
+        Priority::Low => ("⏷", pal().priority_low),
+        Priority::Medium => ("=", pal().yellow),
+        Priority::High => ("⏶", pal().priority_high),
+        Priority::Urgent => ("⏫", pal().red),
     }
 }
 

@@ -3,9 +3,10 @@
 
 use crate::board::{self, BoardAction, BoardView, GitRef, ViewPrefs};
 use crate::db::{Db, LinkKind};
-use crate::git::{self, Branch, FileStatus, LogLine, RepoStatus, Stash};
+use crate::git::{self, repo_name, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
+use crate::theme::{self, palette as pal};
 use crate::worktree::{self, WorktreeAction, WorktreeDialog, WorktreeRequest};
 use crate::worktree_graph::{self, GraphAction, GraphView, RepoTrees};
 use eframe::egui::{
@@ -15,19 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-const GRAPH_COLORS: [Color32; 6] = [
-    Color32::from_rgb(0x4e, 0x9a, 0xf1),
-    Color32::from_rgb(0xe5, 0x7a, 0x2e),
-    Color32::from_rgb(0x3f, 0xb9, 0x50),
-    Color32::from_rgb(0xc0, 0x5a, 0xd8),
-    Color32::from_rgb(0xd9, 0x4f, 0x4f),
-    Color32::from_rgb(0x2a, 0xb3, 0xb3),
-];
-const GREEN: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
-const RED: Color32 = Color32::from_rgb(0xe0, 0x55, 0x55);
-const YELLOW: Color32 = Color32::from_rgb(0xd8, 0xa6, 0x2a);
-const BLUE: Color32 = Color32::from_rgb(0x4e, 0x9a, 0xf1);
-const MAGENTA: Color32 = Color32::from_rgb(0xc0, 0x5a, 0xd8);
 
 const SHOW_ACTIVITY_KEY: &str = "show_activity";
 const BOARD_PREFS_KEY: &str = "board_prefs";
@@ -300,11 +288,7 @@ pub struct AgencyApp {
 
 impl AgencyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Arrows, dots and other symbols used across the UI are only in the bundled monospace
-        // font, so fall back to it for proportional text instead of drawing empty boxes.
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".to_owned());
-        cc.egui_ctx.set_fonts(fonts);
+        theme::install(&cc.egui_ctx);
         let (tx, rx) = channel();
         let (store, load_error) = Store::load();
         let (db, db_error) = match Db::open() {
@@ -975,7 +959,7 @@ impl AgencyApp {
         });
         egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
             for e in &self.activity {
-                let mark = if e.ok { RichText::new("OK ").color(GREEN) } else { RichText::new("ERR").color(RED) };
+                let mark = if e.ok { RichText::new("OK ").color(pal().green) } else { RichText::new("ERR").color(pal().red) };
                 ui.horizontal(|ui| {
                     ui.label(mark.monospace());
                     ui.strong(&e.repo);
@@ -991,7 +975,7 @@ impl AgencyApp {
     fn summary_text(&self, repo: &Path) -> RichText {
         match self.summaries.get(repo) {
             None => RichText::new("…").weak(),
-            Some(Err(_)) => RichText::new("unavailable").color(RED),
+            Some(Err(_)) => RichText::new("unavailable").color(pal().red),
             Some(Ok(s)) => {
                 let mut t = s.branch.clone();
                 if s.ahead > 0 {
@@ -1002,7 +986,7 @@ impl AgencyApp {
                 }
                 if !s.files.is_empty() {
                     t.push_str(&format!(" +{}", s.files.len()));
-                    RichText::new(t).color(YELLOW).small()
+                    RichText::new(t).color(pal().yellow).small()
                 } else {
                     RichText::new(t).weak().small()
                 }
@@ -1061,7 +1045,7 @@ impl AgencyApp {
             }
             if let Some(set) = self.terminals.get(repo).filter(|s| !s.tabs.is_empty()) {
                 let unseen = set.has_unseen_output();
-                let badge = if unseen { RichText::new(">_ ●").color(BLUE) } else { RichText::new(">_").weak() };
+                let badge = if unseen { RichText::new(">_ ●").color(pal().blue) } else { RichText::new(">_").weak() };
                 let hover = format!(
                     "{} terminal(s), {} running{}",
                     set.tabs.len(),
@@ -1290,7 +1274,7 @@ impl AgencyApp {
                             ui.label("");
                         }
                         Some(Err(e)) => {
-                            ui.label(RichText::new("unavailable").color(RED)).on_hover_text(e);
+                            ui.label(RichText::new("unavailable").color(pal().red)).on_hover_text(e);
                             ui.label("");
                             ui.label("");
                         }
@@ -1299,9 +1283,9 @@ impl AgencyApp {
                             match &s.upstream {
                                 Some(up) => {
                                     let text = if s.ahead == 0 && s.behind == 0 {
-                                        RichText::new("up to date").color(GREEN)
+                                        RichText::new("up to date").color(pal().green)
                                     } else {
-                                        RichText::new(format!("↑{} ↓{}", s.ahead, s.behind)).color(YELLOW)
+                                        RichText::new(format!("↑{} ↓{}", s.ahead, s.behind)).color(pal().yellow)
                                     };
                                     ui.label(text).on_hover_text(format!("tracking {up}"));
                                 }
@@ -1310,11 +1294,11 @@ impl AgencyApp {
                                 }
                             }
                             if s.files.is_empty() {
-                                ui.label(RichText::new("clean").color(GREEN));
+                                ui.label(RichText::new("clean").color(pal().green));
                             } else {
                                 ui.label(
                                     RichText::new(format!("{} changed ({} staged)", s.files.len(), s.staged_count()))
-                                        .color(YELLOW),
+                                        .color(pal().yellow),
                                 );
                             }
                         }
@@ -1439,7 +1423,7 @@ impl AgencyApp {
                 ui.label(msg);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    yes = ui.button(RichText::new("Confirm").color(RED)).clicked();
+                    yes = ui.button(RichText::new("Confirm").color(pal().red)).clicked();
                     no = ui.button("Cancel").clicked();
                 });
             });
@@ -1475,6 +1459,7 @@ impl eframe::App for AgencyApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        theme::track(ctx);
         self.poll_tasks();
         let mut acts = Vec::new();
 
@@ -1518,7 +1503,7 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, 
         ui.horizontal(|ui| {
             ui.heading(repo_name(&path));
             if let Some(s) = &view.status {
-                ui.label(RichText::new(&s.branch).monospace().color(GREEN).strong());
+                ui.label(RichText::new(&s.branch).monospace().color(pal().green).strong());
                 if let Some(up) = &s.upstream {
                     ui.weak(format!("→ {up}  ↑{} ↓{}", s.ahead, s.behind));
                 } else {
@@ -1531,7 +1516,7 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, 
         });
         ui.weak(path.display().to_string());
         if let Some(e) = &view.status_error {
-            ui.colored_label(RED, e);
+            ui.colored_label(pal().red, e);
         }
         ui.horizontal(|ui| {
             if ui.button("Refresh").clicked() {
@@ -1681,7 +1666,7 @@ fn history_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
         });
     egui::CentralPanel::default().show_inside(ui, |ui| {
         if let Some(e) = &view.log_error {
-            ui.colored_label(RED, e);
+            ui.colored_label(pal().red, e);
             return;
         }
         if view.log.is_empty() {
@@ -1748,26 +1733,26 @@ fn log_row(line: &LogLine, font: &FontId, bg: Option<Color32>, text: Color32, we
     let mut job = LayoutJob::default();
     match &line.commit {
         Some(c) => {
-            job.append(&format!("{:<10}", c.short), 0.0, fmt(YELLOW));
+            job.append(&format!("{:<10}", c.short), 0.0, fmt(pal().yellow));
             job.append(&format!("{:<18}", c.date), 0.0, fmt(weak));
             job.append(&format!("{:<18}", truncate(&c.author, 16)), 0.0, fmt(weak));
         }
         None => job.append(&" ".repeat(46), 0.0, fmt(weak)),
     }
     for (col, ch) in line.graph.chars().enumerate() {
-        let color = if ch == ' ' { weak } else { GRAPH_COLORS[(col / 2) % GRAPH_COLORS.len()] };
+        let color = if ch == ' ' { weak } else { pal().graph[(col / 2) % pal().graph.len()] };
         job.append(&ch.to_string(), 0.0, fmt(color));
     }
     if let Some(c) = &line.commit {
         for r in c.refs.split(", ").filter(|r| !r.is_empty()) {
             let color = if r.starts_with("HEAD") {
-                GREEN
+                pal().green
             } else if r.starts_with("tag:") {
-                YELLOW
+                pal().yellow
             } else if r.contains('/') {
-                MAGENTA
+                pal().magenta
             } else {
-                BLUE
+                pal().blue
             };
             job.append(&format!("[{r}]"), 0.0, fmt(color));
             job.append(" ", 0.0, fmt(text));
@@ -1892,7 +1877,7 @@ fn file_row(
                     acts.push(Action::Stage(vec![f.path.clone()]));
                     ui.close_menu();
                 }
-                if !f.conflicted && ui.button(RichText::new("Discard changes…").color(RED)).clicked() {
+                if !f.conflicted && ui.button(RichText::new("Discard changes…").color(pal().red)).clicked() {
                     let what = if f.is_untracked() { "Delete untracked file" } else { "Discard all unstaged changes to" };
                     acts.push(Action::Confirm(
                         "Discard changes".into(),
@@ -1930,7 +1915,7 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
             egui::Grid::new("local_branches").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                 for b in view.branches.iter().filter(|b| !b.is_remote) {
                     let name = if b.is_head {
-                        RichText::new(format!("● {}", b.name)).strong().color(GREEN)
+                        RichText::new(format!("● {}", b.name)).strong().color(pal().green)
                     } else {
                         RichText::new(&b.name)
                     };
@@ -1975,7 +1960,7 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
             ui.heading("Remote branches");
             egui::Grid::new("remote_branches").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                 for b in view.branches.iter().filter(|b| b.is_remote) {
-                    ui.label(RichText::new(&b.name).monospace().color(MAGENTA));
+                    ui.label(RichText::new(&b.name).monospace().color(pal().magenta));
                     ui.monospace(&b.short_hash);
                     ui.weak(&b.date);
                     ui.label(truncate(&b.subject, 60));
@@ -2043,13 +2028,13 @@ fn text_view(ui: &mut egui::Ui, id: &str, lines: &[String]) {
                     let color = if line.starts_with("+++") || line.starts_with("---") {
                         text
                     } else if line.starts_with('+') {
-                        GREEN
+                        pal().green
                     } else if line.starts_with('-') {
-                        RED
+                        pal().red
                     } else if line.starts_with("@@") {
-                        BLUE
+                        pal().blue
                     } else if line.starts_with("commit ") || line.starts_with("diff ") {
-                        YELLOW
+                        pal().yellow
                     } else {
                         text
                     };
@@ -2068,18 +2053,12 @@ fn modal(title: &str) -> egui::Window<'static> {
 
 fn status_color(code: char) -> Color32 {
     match code {
-        'A' | '?' => GREEN,
-        'D' => RED,
-        'M' | 'T' => YELLOW,
-        'R' | 'C' => BLUE,
-        _ => MAGENTA,
+        'A' | '?' => pal().green,
+        'D' => pal().red,
+        'M' | 'T' => pal().yellow,
+        'R' | 'C' => pal().blue,
+        _ => pal().magenta,
     }
-}
-
-fn repo_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn truncate(s: &str, max: usize) -> String {

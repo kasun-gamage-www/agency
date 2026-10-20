@@ -8,6 +8,7 @@ mod filter;
 mod git;
 mod store;
 mod terminal;
+mod theme;
 mod ticket_list;
 mod ticket_panel;
 mod worktree;

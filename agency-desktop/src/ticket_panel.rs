@@ -3,14 +3,15 @@
 //! it only emits `BoardAction`s.
 
 use crate::board::{
-    branch_name, confirm_delete, kind_color, kind_icon, label_chip, priority_marker, rgb, today, BoardAction, RED,
-    YELLOW,
+    branch_name, confirm_delete, kind_color, kind_icon, label_chip, priority_marker, rgb, today, BoardAction,
 };
+use crate::git::repo_name;
+use crate::theme::palette as pal;
 use crate::db::{self, BoardData, ChecklistItem, LinkKind, Priority, Ticket, TicketDetail, TicketKind, PALETTE};
 use chrono::{DateTime, Local, NaiveDate};
 use eframe::egui::{self, CursorIcon, Id, RichText, Stroke, TextStyle};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const DATE_FORMAT: &str = "%Y-%m-%d";
 
@@ -101,7 +102,7 @@ fn header(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
         ui.label(RichText::new(kind_icon(t.kind)).color(kind_color(t.kind)));
         ui.label(RichText::new(&t.key).monospace().strong());
         if t.archived {
-            ui.label(RichText::new("Archived").color(YELLOW));
+            ui.label(RichText::new("Archived").color(pal().yellow));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("🗙").on_hover_text("Close (Esc)").clicked() {
@@ -118,7 +119,7 @@ fn header(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(RichText::new("Delete…").color(RED)).clicked() {
+                if ui.button(RichText::new("Delete…").color(pal().red)).clicked() {
                     acts.push(confirm_delete(t));
                     ui.close_menu();
                 }
@@ -228,7 +229,7 @@ fn fields(ui: &mut egui::Ui, ed: &mut Editor, data: &BoardData, acts: &mut Vec<B
                     let overdue = ed.draft.due_date.as_deref().is_some_and(|d| d < today().as_str());
                     let done = data.columns.iter().any(|c| c.id == ed.draft.column_id && c.is_done);
                     if overdue && !done {
-                        ui.label(RichText::new("overdue").color(RED));
+                        ui.label(RichText::new("overdue").color(pal().red));
                     }
                     if ui.small_button("🗙").on_hover_text("Clear the due date").clicked() {
                         ed.draft.due_date = None;
@@ -520,10 +521,6 @@ fn development(ui: &mut egui::Ui, ed: &mut Editor, repos: &[PathBuf], acts: &mut
         });
     }
     ui.add_space(12.0);
-}
-
-fn repo_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into())
 }
 
 fn activity(ui: &mut egui::Ui, ed: &Editor) {

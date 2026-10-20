@@ -5,15 +5,12 @@
 //! `load` gathers the data on a background thread; drawing only emits `GraphAction`s.
 
 use crate::git::{self, RepoStatus, Worktree};
+use crate::theme::palette as pal;
 use crate::worktree::repo_name;
 use eframe::egui::{self, epaint::CubicBezierShape, pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const GREEN: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
-const RED: Color32 = Color32::from_rgb(0xe0, 0x55, 0x55);
-const YELLOW: Color32 = Color32::from_rgb(0xd8, 0xa6, 0x2a);
-const BLUE: Color32 = Color32::from_rgb(0x4e, 0x9a, 0xf1);
 
 const NODE_W: f32 = 300.0;
 const COL_GAP: f32 = 140.0;
@@ -250,10 +247,10 @@ pub fn graph_ui(ui: &mut egui::Ui, view: &mut GraphView, acts: &mut Vec<GraphAct
         // Edges go under the nodes: reserve their slots now, fill them once nodes are placed.
         let edge_slots: Vec<_> = rects.iter().map(|_| ui.painter().add(egui::Shape::Noop)).collect();
         let (border, weak) = (ui.visuals().widgets.noninteractive.bg_stroke.color, ui.visuals().weak_text_color());
-        let root = node(ui, root_rect, BLUE, |ui| root_node(ui, graph, acts));
+        let root = node(ui, root_rect, pal().blue, |ui| root_node(ui, graph, acts));
         for ((n, rect), slot) in graph.nodes.iter().zip(&rects).zip(edge_slots) {
             let placed = node(ui, *rect, border, |ui| branch_node(ui, n, acts));
-            let color = if n.members.iter().any(|m| m.prunable) { RED } else { weak };
+            let color = if n.members.iter().any(|m| m.prunable) { pal().red } else { weak };
             ui.painter().set(slot, edge(root.right_center(), placed.left_center(), color));
         }
     });
@@ -286,7 +283,7 @@ fn edge(from: Pos2, to: Pos2, color: Color32) -> egui::Shape {
 
 fn root_node(ui: &mut egui::Ui, graph: &Graph, acts: &mut Vec<GraphAction>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("●").color(BLUE));
+        ui.label(RichText::new("●").color(pal().blue));
         ui.strong("main");
         ui.weak("each repository's own checkout");
     });
@@ -296,7 +293,7 @@ fn root_node(ui: &mut egui::Ui, graph: &Graph, acts: &mut Vec<GraphAction>) {
             repo_link(ui, &row.repo, &row.repo, acts);
             match &row.error {
                 Some(e) => {
-                    ui.label(RichText::new("unavailable").color(RED)).on_hover_text(e);
+                    ui.label(RichText::new("unavailable").color(pal().red)).on_hover_text(e);
                 }
                 None => {
                     ui.monospace(&row.branch);
@@ -309,7 +306,7 @@ fn root_node(ui: &mut egui::Ui, graph: &Graph, acts: &mut Vec<GraphAction>) {
 
 fn branch_node(ui: &mut egui::Ui, n: &BranchNode, acts: &mut Vec<GraphAction>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("🔀").color(GREEN));
+        ui.label(RichText::new("🔀").color(pal().green));
         if n.detached {
             ui.strong(&n.name);
             ui.weak("detached");
@@ -323,13 +320,13 @@ fn branch_node(ui: &mut egui::Ui, n: &BranchNode, acts: &mut Vec<GraphAction>) {
             if m.prunable {
                 ui.label(RichText::new(repo_name(&m.repo)).strikethrough().weak())
                     .on_hover_text(format!("{}\nThe folder is missing; `git worktree prune` removes it.", m.path.display()));
-                ui.label(RichText::new("missing").color(RED).small());
+                ui.label(RichText::new("missing").color(pal().red).small());
                 return;
             }
             repo_link(ui, &m.repo, &m.path, acts);
             if let Some((ahead, behind)) = m.ahead_behind {
                 let text = format!("↑{ahead} ↓{behind}");
-                let color = if behind > 0 { YELLOW } else { ui.visuals().weak_text_color() };
+                let color = if behind > 0 { pal().yellow } else { ui.visuals().weak_text_color() };
                 ui.label(RichText::new(text).color(color).small())
                     .on_hover_text(format!("{ahead} commit(s) not on main, {behind} on main not here"));
             }
@@ -363,8 +360,8 @@ fn repo_link(ui: &mut egui::Ui, repo: &Path, path: &Path, acts: &mut Vec<GraphAc
 
 fn changes(ui: &mut egui::Ui, count: Option<usize>) {
     match count {
-        Some(0) => ui.label(RichText::new("clean").color(GREEN).small()),
-        Some(n) => ui.label(RichText::new(format!("+{n}")).color(YELLOW).small()).on_hover_text(format!("{n} changed file(s)")),
+        Some(0) => ui.label(RichText::new("clean").color(pal().green).small()),
+        Some(n) => ui.label(RichText::new(format!("+{n}")).color(pal().yellow).small()).on_hover_text(format!("{n} changed file(s)")),
         None => ui.label(""),
     };
 }

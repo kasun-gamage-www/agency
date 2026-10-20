@@ -3,13 +3,13 @@
 //! The dialog here only collects a `WorktreeRequest`; `app.rs` runs it on a background
 //! thread and reports each repository to the Activity panel on its own.
 
-use eframe::egui::{self, Color32, RichText, TextStyle};
+use crate::theme::palette as pal;
+use eframe::egui::{self, RichText, TextStyle};
 use std::path::{Path, PathBuf};
 
 /// Folder beside the repositories that holds worktrees unless the user picks another.
 pub const DEFAULT_LOCATION: &str = "z-work-trees";
 
-const RED: Color32 = Color32::from_rgb(0xe0, 0x55, 0x55);
 
 /// Why `name` is not a valid branch name, following the rules of
 /// `git check-ref-format --branch`. `None` means it looks valid; git has the final say.
@@ -221,7 +221,7 @@ pub fn dialog_ui(ctx: &egui::Context, dlg: &mut WorktreeDialog, acts: &mut Vec<W
                 ui.label("");
                 match (&name_error, &folder) {
                     (Some(err), _) if !name.is_empty() => {
-                        ui.colored_label(RED, *err);
+                        ui.colored_label(pal().red, *err);
                     }
                     (None, Some(f)) if *f != name => {
                         ui.weak(format!("Folder: {f}"));
@@ -335,11 +335,7 @@ fn path_hint(ui: &mut egui::Ui, path: &Path) {
     ui.label(RichText::new(shown).weak().small()).on_hover_text(full);
 }
 
-pub(crate) fn repo_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
-}
+pub(crate) use crate::git::repo_name;
 
 #[cfg(test)]
 mod tests {

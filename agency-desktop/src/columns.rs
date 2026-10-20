@@ -123,7 +123,7 @@ pub(crate) fn column_menu(
         acts.push(update(&|c| c.archived = true));
         ui.close_menu();
     }
-    if ui.add_enabled(data.columns.len() > 1, egui::Button::new(RichText::new("Delete column…").color(crate::board::RED))).clicked() {
+    if ui.add_enabled(data.columns.len() > 1, egui::Button::new(RichText::new("Delete column…").color(crate::theme::palette().red))).clicked() {
         state.deleting = Some((column.id, None));
         ui.close_menu();
     }
@@ -363,7 +363,7 @@ fn delete_dialog(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData, a
             ui.weak("Deleting a column cannot be undone.");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                confirm = ui.button(RichText::new("Delete column").color(crate::board::RED)).clicked();
+                confirm = ui.button(RichText::new("Delete column").color(crate::theme::palette().red)).clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });

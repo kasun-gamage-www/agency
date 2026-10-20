@@ -3,8 +3,9 @@
 //! side panel, quick-add and undo) with the kanban view.
 
 use crate::board::{
-    kind_color, kind_icon, label_chip, priority_marker, quick_add, rgb, today, BoardAction, BoardView, RED,
+    kind_color, kind_icon, label_chip, priority_marker, quick_add, rgb, today, BoardAction, BoardView,
 };
+use crate::theme::palette as pal;
 use crate::db::{BoardData, Priority, Ticket, TicketKind};
 use crate::filter::Filter;
 use crate::ticket_panel::ago;
@@ -308,7 +309,7 @@ fn ticket_row(
     });
     row.col(|ui| match &t.due_date {
         Some(due) if !done && due.as_str() < today().as_str() => {
-            ui.label(RichText::new(due).color(RED)).on_hover_text("Overdue");
+            ui.label(RichText::new(due).color(pal().red)).on_hover_text("Overdue");
         }
         Some(due) => {
             ui.label(due);
@@ -468,7 +469,7 @@ fn bulk_bar(ui: &mut egui::Ui, data: &BoardData, state: &mut ListState, acts: &m
         if tickets.iter().any(|t| t.archived) && ui.button("Restore").clicked() {
             chosen = Some(batch(&|t| t.archived.then(|| BoardAction::UpdateTicket(Ticket { archived: false, ..t.clone() }))));
         }
-        if ui.button(RichText::new("Delete…").color(RED)).clicked() {
+        if ui.button(RichText::new("Delete…").color(pal().red)).clicked() {
             chosen = Some(BoardAction::Confirm {
                 title: "Delete tickets".into(),
                 message: format!(

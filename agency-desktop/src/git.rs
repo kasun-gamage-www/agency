@@ -134,6 +134,13 @@ pub fn run_op<S: AsRef<std::ffi::OsStr>>(repo: &Path, args: &[S]) -> Result<Stri
     })
 }
 
+/// The folder name of a repository, for labels.
+pub fn repo_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 pub fn version() -> Option<String> {
     run(Path::new("."), &["--version"]).ok().map(|s| s.trim().to_string())
 }
