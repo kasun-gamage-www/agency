@@ -471,9 +471,10 @@ fn bulk_bar(ui: &mut egui::Ui, data: &BoardData, state: &mut ListState, acts: &m
         }
         if ui.button(RichText::new("Delete…").color(pal().red)).clicked() {
             chosen = Some(BoardAction::Confirm {
-                title: "Delete tickets".into(),
-                message: format!(
-                    "Delete {n} ticket(s) with their checklists and comments?\nYou can bring them back with Undo."
+                spec: crate::widgets::ConfirmSpec::danger(
+                    "Delete tickets",
+                    format!("Delete {n} ticket(s) with their checklists and comments?\nYou can bring them back with Undo."),
+                    format!("Delete {n} ticket(s)"),
                 ),
                 then: Box::new(batch(&|t| Some(BoardAction::DeleteTicket(t.id)))),
             });

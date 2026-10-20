@@ -11,6 +11,7 @@ mod terminal;
 mod theme;
 mod ticket_list;
 mod ticket_panel;
+mod widgets;
 mod worktree;
 mod worktree_graph;
 

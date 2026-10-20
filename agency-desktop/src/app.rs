@@ -7,6 +7,7 @@ use crate::git::{self, repo_name, Branch, FileStatus, LogLine, RepoStatus, Stash
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
 use crate::theme::{self, palette as pal};
+use crate::widgets::{self, ConfirmSpec, ModalResult};
 use crate::worktree::{self, WorktreeAction, WorktreeDialog, WorktreeRequest};
 use crate::worktree_graph::{self, GraphAction, GraphView, RepoTrees};
 use eframe::egui::{
@@ -82,7 +83,9 @@ enum Action {
     CloseTerminal(PathBuf, usize),
     RestartTerminal(PathBuf, usize),
     SelectTerminal(PathBuf, usize),
-    Confirm(String, String, Box<Action>),
+    Confirm(ConfirmSpec, Box<Action>),
+    /// Ask before deleting project `i`, saying how much of its board goes with it.
+    AskDeleteProject(usize),
     /// Open the New-worktree dialog for a project's repositories, or for one repository.
     OpenWorktree { project: Option<usize>, repo: Option<PathBuf> },
     Worktree(WorktreeAction),
@@ -282,7 +285,8 @@ pub struct AgencyApp {
     rename_project: Option<(usize, String)>,
     manage_project: Option<usize>,
     worktree_dialog: Option<WorktreeDialog>,
-    confirm: Option<(String, String, Action)>,
+    /// The open confirmation: what it asks, what runs on confirm, and whether it is armed.
+    confirm: Option<(ConfirmSpec, Action, bool)>,
     error: Option<String>,
 }
 
@@ -850,11 +854,26 @@ impl AgencyApp {
                     set.active = i.min(set.tabs.len().saturating_sub(1));
                 }
             }
-            Action::Confirm(title, msg, action) => self.confirm = Some((title, msg, *action)),
+            Action::Confirm(spec, action) => self.confirm = Some((spec, *action, false)),
+            Action::AskDeleteProject(i) => {
+                let Some(project) = self.store.projects.get(i) else { return };
+                let tickets = self.db.as_ref().and_then(|db| db.ticket_count_for_project(&project.id).ok()).unwrap_or(0);
+                let board = match tickets {
+                    0 => "its board".to_string(),
+                    1 => "its board with 1 ticket".to_string(),
+                    n => format!("its board with {n} tickets"),
+                };
+                let message = format!(
+                    "Delete project \"{}\" and {board} (checklists, comments and links included)?\n\
+                     Its repositories stay in the workspace and nothing on disk is touched. This can't be undone.",
+                    project.name
+                );
+                self.confirm = Some((ConfirmSpec::danger("Delete project", message, "Delete project"), Action::DeleteProject(i), false));
+            }
             Action::OpenWorktree { project, repo } => self.open_worktree_dialog(project, repo),
             Action::Worktree(action) => self.handle_worktree_action(action),
-            Action::Board(BoardAction::Confirm { title, message, then }) => {
-                self.confirm = Some((title, message, Action::Board(*then)));
+            Action::Board(BoardAction::Confirm { spec, then }) => {
+                self.confirm = Some((spec, Action::Board(*then), false));
             }
             Action::Board(BoardAction::ScanGit) => self.scan_board_refs(),
             Action::Board(BoardAction::CreateBranch { ticket, repo, name }) => self.create_ticket_branch(ticket, repo, name),
@@ -1024,16 +1043,30 @@ impl AgencyApp {
                     ui.close_menu();
                 }
                 if let Some(p) = project {
-                    if ui.button("Remove from project").clicked() {
-                        acts.push(Action::SetRepoInProject(p, repo.to_path_buf(), false));
+                    if ui.button("Remove from project…").clicked() {
+                        let project_name = self.store.projects.get(p).map_or("", |p| p.name.as_str());
+                        acts.push(Action::Confirm(
+                            ConfirmSpec::plain(
+                                "Remove from project",
+                                format!(
+                                    "Remove {} from \"{project_name}\"?\nIt stays in the workspace and files on disk are not touched.",
+                                    repo_name(repo)
+                                ),
+                                "Remove",
+                            ),
+                            Box::new(Action::SetRepoInProject(p, repo.to_path_buf(), false)),
+                        ));
                         ui.close_menu();
                     }
-                } else if ui.button("Remove from workspace").clicked() {
+                } else if ui.button("Remove from workspace…").clicked() {
                     acts.push(Action::Confirm(
-                        "Remove repository".into(),
-                        format!(
-                            "Remove {} from the workspace and all projects?\nFiles on disk are not touched.",
-                            repo.display()
+                        ConfirmSpec::plain(
+                            "Remove repository",
+                            format!(
+                                "Remove {} from the workspace and all projects?\nFiles on disk are not touched.",
+                                repo.display()
+                            ),
+                            "Remove",
                         ),
                         Box::new(Action::RemoveRepo(repo.to_path_buf())),
                     ));
@@ -1138,14 +1171,7 @@ impl AgencyApp {
                             acts.push(Action::OpenRename(i));
                         }
                         if ui.small_button("Delete").clicked() {
-                            acts.push(Action::Confirm(
-                                "Delete project".into(),
-                                format!(
-                                    "Delete project \"{}\"?\nIts repositories stay in the workspace.",
-                                    project.name
-                                ),
-                                Box::new(Action::DeleteProject(i)),
-                            ));
+                            acts.push(Action::AskDeleteProject(i));
                         }
                     });
                 });
@@ -1328,43 +1354,19 @@ impl AgencyApp {
 
     fn dialogs(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
         if let Some(name) = self.new_project.as_mut() {
-            let (mut submit, mut close) = (false, false);
-            modal("New project").show(ctx, |ui| {
-                ui.label("Project name");
-                let resp = ui.text_edit_singleline(name);
-                if !resp.has_focus() && name.is_empty() {
-                    resp.request_focus();
+            if let Some(result) = widgets::prompt_modal(ctx, "New project", "Project name", "Create", name) {
+                if let Some(name) = result {
+                    acts.push(Action::CreateProject(name));
                 }
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    let valid = !name.trim().is_empty();
-                    submit = (ui.add_enabled(valid, egui::Button::new("Create")).clicked() || enter) && valid;
-                    close = ui.button("Cancel").clicked();
-                });
-            });
-            if submit {
-                acts.push(Action::CreateProject(name.trim().to_string()));
-            }
-            if submit || close {
                 self.new_project = None;
             }
         }
 
         if let Some((i, name)) = self.rename_project.as_mut() {
-            let (mut submit, mut close) = (false, false);
-            modal("Rename project").show(ctx, |ui| {
-                let resp = ui.text_edit_singleline(name);
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    let valid = !name.trim().is_empty();
-                    submit = (ui.add_enabled(valid, egui::Button::new("Rename")).clicked() || enter) && valid;
-                    close = ui.button("Cancel").clicked();
-                });
-            });
-            if submit {
-                acts.push(Action::RenameProject(*i, name.trim().to_string()));
-            }
-            if submit || close {
+            if let Some(result) = widgets::prompt_modal(ctx, "Rename project", "New name", "Rename", name) {
+                if let Some(name) = result {
+                    acts.push(Action::RenameProject(*i, name));
+                }
                 self.rename_project = None;
             }
         }
@@ -1417,34 +1419,19 @@ impl AgencyApp {
             acts.extend(wt_acts.into_iter().map(Action::Worktree));
         }
 
-        if let Some((title, msg, action)) = &self.confirm {
-            let (mut yes, mut no) = (false, false);
-            modal(title).show(ctx, |ui| {
-                ui.label(msg);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    yes = ui.button(RichText::new("Confirm").color(pal().red)).clicked();
-                    no = ui.button("Cancel").clicked();
-                });
-            });
-            if yes {
-                acts.push(action.clone());
-            }
-            if yes || no {
-                self.confirm = None;
+        if let Some((spec, action, armed)) = self.confirm.as_mut() {
+            match widgets::confirm_modal(ctx, "app", spec, armed) {
+                ModalResult::Pending => {}
+                ModalResult::Confirmed => {
+                    acts.push(action.clone());
+                    self.confirm = None;
+                }
+                ModalResult::Cancelled => self.confirm = None,
             }
         }
 
         if let Some(err) = &self.error {
-            let mut close = false;
-            modal("Something went wrong").show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    ui.label(RichText::new(err).monospace());
-                });
-                ui.add_space(8.0);
-                close = ui.button("OK").clicked();
-            });
-            if close {
+            if widgets::error_modal(ctx, err) {
                 self.error = None;
             }
         }
@@ -1596,8 +1583,11 @@ fn terminal_tab_ui(ui: &mut egui::Ui, path: &Path, terms: Option<&mut TermSet>, 
                     let action = Action::CloseTerminal(path.to_path_buf(), i);
                     acts.push(if t.is_alive() {
                         Action::Confirm(
-                            "Close terminal".into(),
-                            "Close this terminal?\nAnything running in it will be stopped.".into(),
+                            ConfirmSpec::danger(
+                                "Close terminal",
+                                "Close this terminal?\nAnything running in it will be stopped.",
+                                "Close terminal",
+                            ),
                             Box::new(action),
                         )
                     } else {
@@ -1879,9 +1869,9 @@ fn file_row(
                 }
                 if !f.conflicted && ui.button(RichText::new("Discard changes…").color(pal().red)).clicked() {
                     let what = if f.is_untracked() { "Delete untracked file" } else { "Discard all unstaged changes to" };
+                    let button = if f.is_untracked() { "Delete file" } else { "Discard changes" };
                     acts.push(Action::Confirm(
-                        "Discard changes".into(),
-                        format!("{what} {}?\nThis cannot be undone.", f.path),
+                        ConfirmSpec::danger("Discard changes", format!("{what} {}?\nThis cannot be undone.", f.path), button),
                         Box::new(Action::Discard(f.clone())),
                     ));
                     ui.close_menu();
@@ -1937,16 +1927,18 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
                             if let Some(h) = &head {
                                 if ui.small_button("Merge").on_hover_text(format!("Merge {} into {h}", b.name)).clicked() {
                                     acts.push(Action::Confirm(
-                                        "Merge branch".into(),
-                                        format!("Merge {} into {h}?", b.name),
+                                        ConfirmSpec::plain("Merge branch", format!("Merge {} into {h}?", b.name), "Merge"),
                                         Box::new(Action::Merge(b.name.clone())),
                                     ));
                                 }
                             }
                             if ui.small_button("Delete").clicked() {
                                 acts.push(Action::Confirm(
-                                    "Delete branch".into(),
-                                    format!("Delete local branch {}?\n(Fails if it isn't fully merged.)", b.name),
+                                    ConfirmSpec::danger(
+                                        "Delete branch",
+                                        format!("Delete local branch {}?", b.name),
+                                        "Delete branch",
+                                    ),
                                     Box::new(Action::DeleteBranch(b.name.clone(), false)),
                                 ));
                             }
@@ -1971,8 +1963,7 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
                         if let Some(h) = &head {
                             if ui.small_button("Merge").on_hover_text(format!("Merge {} into {h}", b.name)).clicked() {
                                 acts.push(Action::Confirm(
-                                    "Merge branch".into(),
-                                    format!("Merge {} into {h}?", b.name),
+                                    ConfirmSpec::plain("Merge branch", format!("Merge {} into {h}?", b.name), "Merge"),
                                     Box::new(Action::Merge(b.name.clone())),
                                 ));
                             }
@@ -1997,8 +1988,11 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
                         }
                         if ui.small_button("Drop").clicked() {
                             acts.push(Action::Confirm(
-                                "Drop stash".into(),
-                                format!("Drop {} ({})?", s.name, s.subject),
+                                ConfirmSpec::danger(
+                                    "Drop stash",
+                                    format!("Drop {} ({})?\nThe stashed changes are lost.", s.name, s.subject),
+                                    "Drop stash",
+                                ),
                                 Box::new(Action::StashDrop(s.name.clone())),
                             ));
                         }
@@ -2042,13 +2036,6 @@ fn text_view(ui: &mut egui::Ui, id: &str, lines: &[String]) {
                 }
             });
     });
-}
-
-fn modal(title: &str) -> egui::Window<'static> {
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
 }
 
 fn status_color(code: char) -> Color32 {

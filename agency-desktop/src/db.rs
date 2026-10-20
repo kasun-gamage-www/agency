@@ -439,6 +439,16 @@ impl Db {
         Ok(())
     }
 
+    /// How many tickets (archived included) are on a project's board; 0 if it has none.
+    pub fn ticket_count_for_project(&self, project_id: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tickets t JOIN boards b ON b.id = t.board_id WHERE b.project_id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
     pub fn load_board(&self, board_id: i64) -> Result<BoardData> {
         let board = self.conn.query_row(
             "SELECT id, project_id, key_prefix FROM boards WHERE id = ?1",

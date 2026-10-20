@@ -411,8 +411,11 @@ fn comments(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Delete").clicked() {
                         acts.push(BoardAction::Confirm {
-                            title: "Delete comment".into(),
-                            message: "Delete this comment? This cannot be undone.".into(),
+                            spec: crate::widgets::ConfirmSpec::danger(
+                                "Delete comment",
+                                "Delete this comment? This cannot be undone.",
+                                "Delete comment",
+                            ),
                             then: Box::new(BoardAction::DeleteComment(c.id)),
                         });
                     }

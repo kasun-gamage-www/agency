@@ -310,8 +310,11 @@ fn labels_section(ui: &mut egui::Ui, settings: &mut Settings, data: &BoardData, 
             ui.weak(format!("{used} ticket(s)"));
             if ui.small_button("🗑").on_hover_text("Delete label").clicked() {
                 acts.push(BoardAction::Confirm {
-                    title: "Delete label".into(),
-                    message: format!("Delete the label \"{}\"? It is removed from {used} ticket(s).", label.name),
+                    spec: crate::widgets::ConfirmSpec::danger(
+                        "Delete label",
+                        format!("Delete the label \"{}\"? It is removed from {used} ticket(s).", label.name),
+                        "Delete label",
+                    ),
                     then: Box::new(BoardAction::DeleteLabel(label.id)),
                 });
             }
@@ -343,12 +346,10 @@ fn delete_dialog(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData, a
         *target = others.iter().find(|c| !c.archived).or(others.first()).map(|c| c.id);
     }
     let (mut confirm, mut cancel) = (false, false);
-    egui::Window::new("Delete column")
-        .id(Id::new("delete_column"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
+    let resp = egui::Modal::new(Id::new("delete_column")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Delete column");
+            ui.add_space(6.0);
             if count == 0 {
                 ui.label(format!("Delete the empty column \"{}\"?", column.name));
             } else {
@@ -361,12 +362,15 @@ fn delete_dialog(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData, a
                 });
             }
             ui.weak("Deleting a column cannot be undone.");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                confirm = ui.button(RichText::new("Delete column").color(crate::theme::palette().red)).clicked();
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                confirm = ui.add(crate::widgets::primary_button("Delete column", true)).clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
+    cancel |= resp.should_close();
+    // Enter confirms unless the target list is open.
+    confirm |= !cancel && !ctx.memory(|m| m.any_popup_open()) && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     if confirm {
         acts.push(BoardAction::DeleteColumn { column: column.id, move_to: if count > 0 { *target } else { None } });
     }

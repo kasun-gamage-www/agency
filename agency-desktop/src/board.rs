@@ -8,6 +8,7 @@ use crate::db::{
 };
 use crate::filter::{self, Filter};
 use crate::theme::palette as pal;
+use crate::widgets::ConfirmSpec;
 use crate::store::Project;
 use crate::ticket_list::{self, ListPrefs, ListState};
 use crate::ticket_panel::{self, Editor};
@@ -71,7 +72,7 @@ pub enum BoardAction {
     Undo,
     Reload,
     /// Ask the user before applying `then`.
-    Confirm { title: String, message: String, then: Box<BoardAction> },
+    Confirm { spec: ConfirmSpec, then: Box<BoardAction> },
 }
 
 /// How to reverse one change to a ticket. Checklist and comment edits are not undoable.
@@ -504,7 +505,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
 /// Board-wide keys. They apply only while no text field has focus, so typing is never hijacked.
 fn shortcuts(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>) {
     use egui::{Key, Modifiers};
-    if ui.ctx().wants_keyboard_input() {
+    // Nor while a dialog is open: its keys belong to it.
+    if ui.ctx().wants_keyboard_input() || ui.ctx().memory(|m| m.top_modal_layer().is_some()) {
         return;
     }
     let pressed = |key: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
@@ -877,10 +879,13 @@ fn ticket_card(
 
 pub(crate) fn confirm_delete(ticket: &Ticket) -> BoardAction {
     BoardAction::Confirm {
-        title: "Delete ticket".into(),
-        message: format!(
-            "Delete {} \"{}\" with its checklist and comments?\nYou can bring it back with Undo.",
-            ticket.key, ticket.title
+        spec: ConfirmSpec::danger(
+            "Delete ticket",
+            format!(
+                "Delete {} \"{}\" with its checklist and comments?\nYou can bring it back with Undo.",
+                ticket.key, ticket.title
+            ),
+            "Delete ticket",
         ),
         then: Box::new(BoardAction::DeleteTicket(ticket.id)),
     }
