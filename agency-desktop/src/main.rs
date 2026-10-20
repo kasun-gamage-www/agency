@@ -9,6 +9,7 @@ mod git;
 mod store;
 mod terminal;
 mod theme;
+mod toast;
 mod ticket_list;
 mod ticket_panel;
 mod widgets;

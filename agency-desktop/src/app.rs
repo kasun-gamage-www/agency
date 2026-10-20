@@ -7,6 +7,7 @@ use crate::git::{self, repo_name, Branch, FileStatus, LogLine, RepoStatus, Stash
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
 use crate::theme::{self, palette as pal};
+use crate::toast::{ToastAction, ToastKind, Toasts};
 use crate::widgets::{self, ConfirmSpec, ModalResult};
 use crate::worktree::{self, WorktreeAction, WorktreeDialog, WorktreeRequest};
 use crate::worktree_graph::{self, GraphAction, GraphView, RepoTrees};
@@ -116,15 +117,16 @@ enum TaskMsg {
     Op { repo: PathBuf, label: String, result: Result<String, String> },
     Summary { repo: PathBuf, result: Result<RepoStatus, String> },
     /// Branches and commits found in a project's repositories, for linking to tickets.
-    BoardRefs { project_id: String, refs: Vec<GitRef> },
+    BoardRefs { project_id: String, refs: Vec<GitRef>, manual: bool },
     /// A worktree batch finished; `created` holds the new working trees that succeeded.
-    WorktreesDone { project_name: String, add_project: bool, created: Vec<PathBuf> },
+    WorktreesDone { project_name: String, branch: String, add_project: bool, attempted: usize, created: Vec<PathBuf> },
     /// The worktrees of a project's repositories, for its Graph.
     Graph { project_id: String, data: Vec<RepoTrees> },
 }
 
 struct LogEntry {
-    repo: String,
+    /// The repository, or another short name for where it happened ("Board").
+    context: String,
     label: String,
     ok: bool,
     output: String,
@@ -281,6 +283,9 @@ pub struct AgencyApp {
     ctx: egui::Context,
     activity: Vec<LogEntry>,
     show_activity: bool,
+    /// Failures logged since the Activity panel was last opened.
+    unseen_errors: usize,
+    toasts: Toasts,
     new_project: Option<String>,
     rename_project: Option<(usize, String)>,
     manage_project: Option<usize>,
@@ -314,6 +319,8 @@ impl AgencyApp {
             rx,
             ctx: cc.egui_ctx.clone(),
             activity: Vec::new(),
+            unseen_errors: 0,
+            toasts: Toasts::default(),
             show_activity: cc
                 .storage
                 .and_then(|s| eframe::get_value(s, SHOW_ACTIVITY_KEY))
@@ -358,16 +365,49 @@ impl AgencyApp {
         }
     }
 
+    /// Logs a git operation's outcome to Activity and says how it went in a toast.
     fn record(&mut self, repo: &Path, label: &str, result: Result<String, String>) {
         let name = repo_name(repo);
-        let (ok, output) = match result {
-            Ok(out) => (true, out),
-            Err(e) => {
-                self.report_error(format!("{label} failed in {name}:\n{e}"));
-                (false, e)
+        match result {
+            Ok(output) => {
+                // Staging shows up in the file lists straight away, so it needs no toast, and
+                // a worktree batch gets one summary toast when it finishes.
+                if !matches!(label, "Stage" | "Unstage") && !label.starts_with("New worktree") {
+                    self.toasts.push(ToastKind::Success, format!("{label} done in {name}"));
+                }
+                self.activity.push(LogEntry { context: name, label: label.to_string(), ok: true, output });
             }
+            Err(e) => self.log_error(name.clone(), label, &format!("{label} failed in {name}"), e),
+        }
+    }
+
+    /// Reports a failure that doesn't stop the app: a toast with the short text, and
+    /// the full error in Activity.
+    fn notify_error(&mut self, context: &str, msg: String) {
+        let (headline, detail) = match msg.split_once('\n') {
+            Some((first, rest)) => (first.trim_end_matches(':').to_string(), rest.to_string()),
+            None => (msg.clone(), String::new()),
         };
-        self.activity.push(LogEntry { repo: name, label: label.to_string(), ok, output });
+        self.log_error(context.to_string(), &headline, &headline, if detail.is_empty() { msg } else { detail });
+    }
+
+    fn log_error(&mut self, context: String, label: &str, toast: &str, output: String) {
+        let button = (!self.show_activity).then_some(("Details", ToastAction::OpenActivity));
+        self.toasts.push_with(ToastKind::Error, toast, button);
+        self.activity.push(LogEntry { context, label: label.to_string(), ok: false, output });
+        if !self.show_activity {
+            self.unseen_errors += 1;
+        }
+    }
+
+    fn handle_toast_action(&mut self, action: ToastAction) {
+        match action {
+            ToastAction::OpenActivity => {
+                self.show_activity = true;
+                self.unseen_errors = 0;
+            }
+            ToastAction::BoardUndo => self.handle(Action::Board(BoardAction::Undo)),
+        }
     }
 
     fn refresh_summary(&mut self, repo: PathBuf) {
@@ -405,7 +445,7 @@ impl AgencyApp {
                 set.tabs.push(t);
                 set.active = set.tabs.len() - 1;
             }
-            Err(e) => self.report_error(format!("Could not open a terminal in {}:\n{e}", repo_name(repo))),
+            Err(e) => self.notify_error(&repo_name(repo), format!("Could not open a terminal in {}:\n{e}", repo_name(repo))),
         }
     }
 
@@ -416,13 +456,16 @@ impl AgencyApp {
                     self.loading.remove(&repo);
                     self.summaries.insert(repo, result);
                 }
-                TaskMsg::BoardRefs { project_id, refs } => {
+                TaskMsg::BoardRefs { project_id, refs, manual } => {
                     let Some(db) = self.db.as_mut() else { continue };
                     let Some(view) = self.board_view.as_mut().filter(|v| v.project_id == project_id) else { continue };
+                    view.syncing = false;
                     match view.link_git_refs(db, &refs) {
-                        Ok(0) => view.notice = Some("Git: no new links".into()),
-                        Ok(n) => view.notice = Some(format!("Git: {n} new link(s)")),
-                        Err(e) => self.report_error(format!("Could not link git refs: {e}")),
+                        // The automatic scan on opening a board stays quiet unless it finds something.
+                        Ok(0) if manual => self.toasts.push(ToastKind::Info, "Git sync: no new branches or commits to link"),
+                        Ok(0) => {}
+                        Ok(n) => self.toasts.push(ToastKind::Success, format!("Git sync: linked {n} branch(es) or commit(s)")),
+                        Err(e) => self.notify_error("Board", format!("Could not link git refs:\n{e}")),
                     }
                 }
                 TaskMsg::Op { repo, label, result } => {
@@ -437,15 +480,29 @@ impl AgencyApp {
                         view.set_data(&data);
                     }
                 }
-                TaskMsg::WorktreesDone { project_name, add_project, created } => {
+                TaskMsg::WorktreesDone { project_name, branch, add_project, attempted, created } => {
                     if let Selection::Graph(i) = self.selection {
                         self.open_graph(i);
                     }
-                    if add_project && !created.is_empty() {
+                    let made = created.len();
+                    let (kind, mut text) = match made {
+                        n if n == attempted && n == 1 => (ToastKind::Success, format!("Created a worktree for {branch}")),
+                        n if n == attempted => (ToastKind::Success, format!("Created {n} worktrees for {branch}")),
+                        0 => (ToastKind::Error, format!("No worktrees were created for {branch}")),
+                        n => (ToastKind::Error, format!("Created {n} of {attempted} worktrees for {branch}")),
+                    };
+                    if add_project && made > 0 {
+                        text.push_str(&format!(" in the new project \"{project_name}\""));
                         self.store.projects.push(Project::new(project_name));
                         let i = self.store.projects.len() - 1;
                         self.add_repos(created, Some(i));
                         self.select(Selection::Project(i));
+                    }
+                    if kind == ToastKind::Error {
+                        // The failures themselves are already in Activity, one per repository.
+                        self.toasts.push_with(kind, text, Some(("Details", ToastAction::OpenActivity)));
+                    } else {
+                        self.toasts.push(kind, text);
                     }
                 }
             }
@@ -508,9 +565,9 @@ impl AgencyApp {
             view.repos = project.repos.clone();
         }
         match result {
-            Err(e) => self.report_error(format!("Could not load the board: {e}")),
+            Err(e) => self.notify_error("Board", format!("Could not load the board:\n{e}")),
             // Pick up branches and commits made since the board was last open.
-            Ok(()) if !reopened => self.scan_board_refs(),
+            Ok(()) if !reopened => self.scan_board_refs(false),
             Ok(()) => {}
         }
     }
@@ -554,15 +611,34 @@ impl AgencyApp {
 
     fn handle_board_action(&mut self, action: BoardAction) {
         let (Some(db), Some(view)) = (self.db.as_mut(), self.board_view.as_mut()) else { return };
-        if let Err(e) = view.apply(db, action) {
-            self.report_error(e.to_string());
+        let undoing = matches!(action, BoardAction::Undo);
+        let undo_label = view.undo_label();
+        let result = view.apply(db, action);
+        let feedback = std::mem::take(&mut view.feedback);
+        if let Err(e) = result {
+            self.notify_error("Board", format!("That change could not be saved:\n{e}"));
         }
+        if undoing {
+            if let Some(label) = undo_label {
+                self.toasts.push(ToastKind::Info, format!("Undid {label}"));
+            }
+            return;
+        }
+        // A bulk archive reports once, not once per ticket.
+        let text = match feedback.as_slice() {
+            [] => return,
+            [(one, _)] => one.clone(),
+            many => format!("{} {} tickets", many[0].0.split(' ').next().unwrap_or("Changed"), many.len()),
+        };
+        let undoable = feedback.iter().any(|(_, u)| *u);
+        self.toasts.push_with(ToastKind::Success, text, undoable.then_some(("Undo", ToastAction::BoardUndo)));
     }
 
     /// Lists branches and recent commits in the open board's repositories on a background
     /// thread; `poll_tasks` links the ones that mention ticket keys.
-    fn scan_board_refs(&mut self) {
-        let Some(view) = self.board_view.as_ref() else { return };
+    fn scan_board_refs(&mut self, manual: bool) {
+        let Some(view) = self.board_view.as_mut() else { return };
+        view.syncing |= manual;
         let (project_id, repos) = (view.project_id.clone(), view.repos.clone());
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -580,7 +656,7 @@ impl AgencyApp {
                     refs.push(GitRef { repo: repo.clone(), kind: LinkKind::Commit, target: hash, text: subject });
                 }
             }
-            let _ = tx.send(TaskMsg::BoardRefs { project_id, refs });
+            let _ = tx.send(TaskMsg::BoardRefs { project_id, refs, manual });
             ctx.request_repaint();
         });
     }
@@ -592,7 +668,7 @@ impl AgencyApp {
         if created {
             if let (Some(db), Some(view)) = (self.db.as_mut(), self.board_view.as_mut()) {
                 if let Err(e) = view.link_branch(db, ticket, &repo, &name) {
-                    self.report_error(format!("The branch was created but could not be linked: {e}"));
+                    self.notify_error("Board", format!("The branch was created but could not be linked to the ticket:\n{e}"));
                 }
             }
             self.after_change(&repo);
@@ -602,7 +678,7 @@ impl AgencyApp {
     /// Shows a linked branch or commit in its repository's view.
     fn open_ref(&mut self, repo: PathBuf, kind: LinkKind, target: String) {
         if !self.store.repos.contains(&repo) {
-            self.report_error(format!("{} is no longer in the workspace.", repo.display()));
+            self.toasts.push(ToastKind::Error, format!("{} is no longer in the workspace", repo.display()));
             return;
         }
         self.select(Selection::Repo(repo));
@@ -633,7 +709,7 @@ impl AgencyApp {
         }
         self.save();
         if !failures.is_empty() {
-            self.report_error(format!("Not git repositories:\n{}", failures.join("\n")));
+            self.notify_error("Workspace", format!("{} folder(s) skipped: not git repositories:\n{}", failures.len(), failures.join("\n")));
         }
     }
 
@@ -649,7 +725,7 @@ impl AgencyApp {
             (None, None) => return,
         };
         if repos.is_empty() {
-            self.report_error("Add a repository to the project before creating a worktree.".to_string());
+            self.toasts.push(ToastKind::Info, "Add a repository to the project before creating a worktree");
             return;
         }
         let location = self.store.worktree_root_for(project);
@@ -682,6 +758,7 @@ impl AgencyApp {
             WorktreeAction::SaveDefault(location) => {
                 self.store.worktree_root = (location != worktree::DEFAULT_LOCATION).then_some(location);
                 self.save();
+                self.toasts.push(ToastKind::Success, "Saved as the default worktree location");
             }
             WorktreeAction::Close => self.worktree_dialog = None,
         }
@@ -691,6 +768,11 @@ impl AgencyApp {
     /// repository reports as its own `Op`, so one failure never stops the others;
     /// `WorktreesDone` then groups the successes into a project.
     fn spawn_worktrees(&mut self, req: WorktreeRequest) {
+        let n = req.repos.len();
+        self.toasts.push(
+            ToastKind::Info,
+            format!("Creating {} for {}…", if n == 1 { "a worktree".to_string() } else { format!("{n} worktrees") }, req.branch),
+        );
         for repo in &req.repos {
             *self.running.entry(repo.clone()).or_default() += 1;
         }
@@ -719,7 +801,9 @@ impl AgencyApp {
             }
             let _ = tx.send(TaskMsg::WorktreesDone {
                 project_name: req.project_name,
+                branch: req.branch,
                 add_project: req.add_project,
+                attempted: req.repos.len(),
                 created,
             });
             ctx.request_repaint();
@@ -750,7 +834,7 @@ impl AgencyApp {
                 {
                     let found = git::find_repos(&dir, 2);
                     if found.is_empty() {
-                        self.report_error(format!("No git repositories found under {}", dir.display()));
+                        self.toasts.push(ToastKind::Info, format!("No git repositories found under {}", dir.display()));
                     } else {
                         self.add_repos(found, project);
                     }
@@ -787,7 +871,7 @@ impl AgencyApp {
                 if i < self.store.projects.len() {
                     let project = self.store.projects.remove(i);
                     if let Some(Err(e)) = self.db.as_mut().map(|db| db.delete_board_for_project(&project.id)) {
-                        self.report_error(format!("Could not delete the board for {}: {e}", project.name));
+                        self.notify_error("Board", format!("Could not delete the board for {}:\n{e}", project.name));
                     }
                     if self.board_view.as_ref().is_some_and(|v| v.project_id == project.id) {
                         self.board_view = None;
@@ -847,7 +931,7 @@ impl AgencyApp {
                         *slot = t;
                     }
                 }
-                Err(e) => self.report_error(format!("Could not restart the terminal:\n{e}")),
+                Err(e) => self.notify_error(&repo_name(&path), format!("Could not restart the terminal:\n{e}")),
             },
             Action::SelectTerminal(path, i) => {
                 if let Some(set) = self.terminals.get_mut(&path) {
@@ -875,7 +959,7 @@ impl AgencyApp {
             Action::Board(BoardAction::Confirm { spec, then }) => {
                 self.confirm = Some((spec, Action::Board(*then), false));
             }
-            Action::Board(BoardAction::ScanGit) => self.scan_board_refs(),
+            Action::Board(BoardAction::ScanGit) => self.scan_board_refs(true),
             Action::Board(BoardAction::CreateBranch { ticket, repo, name }) => self.create_ticket_branch(ticket, repo, name),
             Action::Board(BoardAction::OpenRef { repo, kind, target }) => self.open_ref(repo, kind, target),
             Action::Board(action) => self.handle_board_action(action),
@@ -956,7 +1040,14 @@ impl AgencyApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy: usize = self.running.values().sum();
-                ui.toggle_value(&mut self.show_activity, format!("Activity ({})", self.activity.len()));
+                let label = match self.unseen_errors {
+                    0 => RichText::new(format!("Activity ({})", self.activity.len())),
+                    n => RichText::new(format!("Activity ({}) · {n} failed", self.activity.len())).color(pal().red),
+                };
+                let toggle = ui.toggle_value(&mut self.show_activity, label);
+                if toggle.on_hover_text("Results and output of git operations").changed() && self.show_activity {
+                    self.unseen_errors = 0;
+                }
                 let terms: usize = self.terminals.values().map(TermSet::alive).sum();
                 if terms > 0 {
                     ui.weak(format!(">_ {terms}")).on_hover_text(format!("{terms} open terminal(s)"));
@@ -981,7 +1072,7 @@ impl AgencyApp {
                 let mark = if e.ok { RichText::new("OK ").color(pal().green) } else { RichText::new("ERR").color(pal().red) };
                 ui.horizontal(|ui| {
                     ui.label(mark.monospace());
-                    ui.strong(&e.repo);
+                    ui.strong(&e.context);
                     ui.label(&e.label);
                 });
                 if !e.output.is_empty() {
@@ -1475,9 +1566,13 @@ impl eframe::App for AgencyApp {
             }
         });
         self.dialogs(ctx, &mut acts);
+        let toast_action = self.toasts.show(ctx);
 
         for a in acts {
             self.handle(a);
+        }
+        if let Some(action) = toast_action {
+            self.handle_toast_action(action);
         }
     }
 }

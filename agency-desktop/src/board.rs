@@ -143,8 +143,10 @@ pub struct BoardView {
     pub(crate) filter: Filter,
     /// The project's repositories, offered when creating a branch for a ticket.
     pub repos: Vec<PathBuf>,
-    /// Short status line shown in the toolbar, e.g. the result of a git sync.
-    pub notice: Option<String>,
+    /// True while a git sync started from the toolbar is running.
+    pub syncing: bool,
+    /// Messages for the app to show as toasts, such as "Archived AD-12"; 	rue marks undoable ones.
+    pub feedback: Vec<(String, bool)>,
     show_shortcuts: bool,
 }
 
@@ -164,7 +166,8 @@ impl BoardView {
             columns_ui: ColumnsUi::default(),
             filter: Filter::default(),
             repos: project.repos.clone(),
-            notice: None,
+            syncing: false,
+            feedback: Vec::new(),
             show_shortcuts: false,
         })
     }
@@ -269,6 +272,10 @@ impl BoardView {
                 if let Some(previous) = self.ticket(ticket.id).cloned() {
                     if !db::describe_changes(&previous, &ticket).is_empty() {
                         db.update_ticket(&ticket)?;
+                        if ticket.archived != previous.archived {
+                            let verb = if ticket.archived { "Archived" } else { "Restored" };
+                            self.feedback.push((format!("{verb} {}", ticket.key), true));
+                        }
                         self.push_undo(Undo::Updated { previous });
                     }
                 }
@@ -334,6 +341,11 @@ impl BoardView {
             Undo::Labels { ticket, labels, .. } => db.set_ticket_labels(ticket, &labels),
             Undo::Deleted(snapshot) => db.restore_ticket(&snapshot),
         }
+    }
+
+    /// What Undo would reverse next, e.g. "moving AD-3".
+    pub fn undo_label(&self) -> Option<String> {
+        self.undo.last().map(Undo::describe)
     }
 
     /// Trimmed to `UNDO_LIMIT` by `apply`, so a batch can't lose its own earlier steps.
@@ -606,7 +618,8 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
         if ui.button("⚙ Settings").on_hover_text("Columns, labels, WIP limits and ticket keys").clicked() {
             view.columns_ui.open_settings();
         }
-        let sync = ui.add_enabled(!view.repos.is_empty(), egui::Button::new("🔀 Sync git"));
+        let sync_label = if view.syncing { "🔀 Syncing…" } else { "🔀 Sync git" };
+        let sync = ui.add_enabled(!view.repos.is_empty() && !view.syncing, egui::Button::new(sync_label));
         let sync = sync.on_hover_text(format!(
             "Link tickets to branches and commits that mention their key, e.g. {}-12",
             view.data.board.key_prefix
@@ -620,9 +633,6 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
         ui.separator();
         filter::search_box(ui, &mut view.filter, acts);
         ui.weak(count_text);
-        if let Some(notice) = &view.notice {
-            ui.weak(format!("· {notice}"));
-        }
         if !archived.is_empty() {
             ui.menu_button(format!("Archived ({})", archived.len()), |ui| {
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
