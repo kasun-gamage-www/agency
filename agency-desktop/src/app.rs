@@ -113,8 +113,42 @@ enum Action {
     StashDrop(String),
 }
 
+/// What to do in the UI once a background git operation finishes.
+#[derive(Clone, Debug, PartialEq)]
+enum OpFollow {
+    None,
+    /// Clear the commit box after a successful commit, unless it was edited meanwhile.
+    ClearCommitMsg(String),
+    ClearNewBranch(String),
+    /// After a failed delete, offer a force delete if the branch isn't merged.
+    OfferForceDelete(String),
+    /// Link a branch just made from a ticket to that ticket.
+    LinkTicketBranch { ticket: i64, name: String },
+}
+
+/// The parts of a repository view read from git on a background thread.
+struct RepoLoad {
+    log: Result<Vec<LogLine>, String>,
+    status: Result<RepoStatus, String>,
+    branches: Vec<Branch>,
+    stashes: Vec<Stash>,
+}
+
+impl RepoLoad {
+    fn read(path: &Path, all_branches: bool, limit: usize) -> Self {
+        Self {
+            log: git::log(path, all_branches, limit),
+            status: git::status(path),
+            branches: git::branches(path).unwrap_or_default(),
+            stashes: git::stashes(path).unwrap_or_default(),
+        }
+    }
+}
+
 enum TaskMsg {
-    Op { repo: PathBuf, label: String, result: Result<String, String> },
+    Op { repo: PathBuf, label: String, result: Result<String, String>, follow: OpFollow },
+    /// Fresh contents for the repository view; `gen` drops answers to older requests.
+    RepoLoaded { path: PathBuf, gen: u64, load: Box<RepoLoad> },
     Summary { repo: PathBuf, result: Result<RepoStatus, String> },
     /// Branches and commits found in a project's repositories, for linking to tickets.
     BoardRefs { project_id: String, refs: Vec<GitRef>, manual: bool },
@@ -151,11 +185,16 @@ struct RepoView {
     branches: Vec<Branch>,
     stashes: Vec<Stash>,
     new_branch: String,
+    /// True until the first background load arrives, and again while reloading.
+    loading: bool,
+    /// Bumped by every load request, so only the newest answer is applied.
+    gen: u64,
 }
 
 impl RepoView {
+    /// An empty view; `AgencyApp::spawn_repo_load` fills it in the background.
     fn new(path: PathBuf) -> Self {
-        let mut v = Self {
+        Self {
             path,
             tab: Tab::History,
             log: Vec::new(),
@@ -174,19 +213,14 @@ impl RepoView {
             branches: Vec::new(),
             stashes: Vec::new(),
             new_branch: String::new(),
-        };
-        v.reload();
-        v
+            loading: true,
+            gen: 0,
+        }
     }
 
-    fn reload(&mut self) {
-        self.load_log();
-        self.load_status();
-        self.load_branches();
-    }
-
-    fn load_log(&mut self) {
-        match git::log(&self.path, self.log_all, self.log_limit) {
+    fn apply(&mut self, load: RepoLoad) {
+        self.loading = false;
+        match load.log {
             Ok(log) => {
                 self.log = log;
                 self.log_error = None;
@@ -196,10 +230,9 @@ impl RepoView {
                 self.log_error = Some(e);
             }
         }
-    }
-
-    fn load_status(&mut self) {
-        match git::status(&self.path) {
+        self.branches = load.branches;
+        self.stashes = load.stashes;
+        match load.status {
             Ok(s) => {
                 self.status = Some(s);
                 self.status_error = None;
@@ -223,11 +256,6 @@ impl RepoView {
                 self.file_diff.clear();
             }
         }
-    }
-
-    fn load_branches(&mut self) {
-        self.branches = git::branches(&self.path).unwrap_or_default();
-        self.stashes = git::stashes(&self.path).unwrap_or_default();
     }
 
     fn select_commit(&mut self, hash: String) {
@@ -433,9 +461,82 @@ impl AgencyApp {
                 RemoteOp::Pull => git::pull(&repo),
                 RemoteOp::Push => git::push(&repo),
             };
-            let _ = tx.send(TaskMsg::Op { repo, label: op.label().to_string(), result });
+            let _ = tx.send(TaskMsg::Op { repo, label: op.label().to_string(), result, follow: OpFollow::None });
             ctx.request_repaint();
         });
+    }
+
+    /// Runs a git operation on a background thread; `poll_tasks` records it, reloads the
+    /// repository and carries out `follow`.
+    fn spawn_repo_op(
+        &mut self,
+        repo: PathBuf,
+        label: &str,
+        follow: OpFollow,
+        job: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
+    ) {
+        *self.running.entry(repo.clone()).or_default() += 1;
+        let (tx, ctx, label) = (self.tx.clone(), self.ctx.clone(), label.to_string());
+        std::thread::spawn(move || {
+            let result = job(&repo);
+            let _ = tx.send(TaskMsg::Op { repo, label, result, follow });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Reads the open repository's history, status and branches on a background thread.
+    fn spawn_repo_load(&mut self) {
+        let Some(view) = self.repo_view.as_mut() else { return };
+        view.gen += 1;
+        view.loading = true;
+        let (path, gen, all, limit) = (view.path.clone(), view.gen, view.log_all, view.log_limit);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let load = Box::new(RepoLoad::read(&path, all, limit));
+            let _ = tx.send(TaskMsg::RepoLoaded { path, gen, load });
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_op(&mut self, repo: &Path, ok: bool, follow: OpFollow) {
+        match follow {
+            OpFollow::None => {}
+            OpFollow::ClearCommitMsg(sent) => {
+                if let Some(view) = self.repo_view.as_mut().filter(|v| ok && v.path == repo && v.commit_msg.trim() == sent) {
+                    view.commit_msg.clear();
+                    view.amend = false;
+                }
+            }
+            OpFollow::ClearNewBranch(sent) => {
+                if let Some(view) = self.repo_view.as_mut().filter(|v| ok && v.path == repo && v.new_branch.trim() == sent) {
+                    view.new_branch.clear();
+                }
+            }
+            OpFollow::OfferForceDelete(name) => {
+                // A failed delete most often means unmerged work; ask git rather than parse its (localised) message.
+                if !ok && git::merged_branches(repo).is_ok_and(|merged| !merged.contains(&name)) {
+                    self.confirm = Some((
+                        ConfirmSpec::danger(
+                            "Branch not merged",
+                            format!("{name} has commits that aren't merged into the current branch.\nDelete it anyway? Those commits will only be reachable from the reflog."),
+                            "Force delete",
+                        ),
+                        Action::DeleteBranch(name, true),
+                        false,
+                    ));
+                }
+            }
+            OpFollow::LinkTicketBranch { ticket, name } => {
+                if !ok {
+                    return;
+                }
+                if let (Some(db), Some(view)) = (self.db.as_mut(), self.board_view.as_mut()) {
+                    if let Err(e) = view.link_branch(db, ticket, repo, &name) {
+                        self.notify_error("Board", format!("The branch was created but could not be linked to the ticket:\n{e}"));
+                    }
+                }
+            }
+        }
     }
 
     fn spawn_terminal(&mut self, repo: &Path) {
@@ -468,12 +569,20 @@ impl AgencyApp {
                         Err(e) => self.notify_error("Board", format!("Could not link git refs:\n{e}")),
                     }
                 }
-                TaskMsg::Op { repo, label, result } => {
+                TaskMsg::Op { repo, label, result, follow } => {
                     if let Some(n) = self.running.get_mut(&repo) {
                         *n = n.saturating_sub(1);
                     }
+                    let ok = result.is_ok();
                     self.record(&repo, &label, result);
+                    self.finish_op(&repo, ok, follow);
                     self.after_change(&repo);
+                }
+                TaskMsg::RepoLoaded { path, gen, load } => {
+                    let Some(view) = self.repo_view.as_mut().filter(|v| v.path == path && v.gen == gen) else { continue };
+                    // The load read the status anyway, so the sidebar needn't ask again.
+                    self.summaries.insert(path, load.status.clone());
+                    view.apply(*load);
                 }
                 TaskMsg::Graph { project_id, data } => {
                     if let Some(view) = self.graph_view.as_mut().filter(|v| v.project_id == project_id) {
@@ -510,10 +619,12 @@ impl AgencyApp {
     }
 
     fn after_change(&mut self, repo: &Path) {
-        if let Some(view) = self.repo_view.as_mut().filter(|v| v.path == repo) {
-            view.reload();
+        if self.repo_view.as_ref().is_some_and(|v| v.path == repo) {
+            // The load refreshes the sidebar summary too.
+            self.spawn_repo_load();
+        } else {
+            self.refresh_summary(repo.to_path_buf());
         }
-        self.refresh_summary(repo.to_path_buf());
     }
 
     fn select(&mut self, sel: Selection) {
@@ -525,8 +636,10 @@ impl AgencyApp {
                         view.tab = Tab::Terminal;
                     }
                     self.repo_view = Some(view);
+                    self.spawn_repo_load();
+                } else {
+                    self.refresh_summary(path.clone());
                 }
-                self.refresh_summary(path.clone());
             }
             Selection::Project(i) => {
                 let repos = self.store.projects.get(*i).map(|p| p.repos.clone()).unwrap_or_default();
@@ -662,17 +775,9 @@ impl AgencyApp {
     }
 
     fn create_ticket_branch(&mut self, ticket: i64, repo: PathBuf, name: String) {
-        let result = git::create_branch(&repo, &name);
-        let created = result.is_ok();
-        self.record(&repo, &format!("Create branch {name}"), result);
-        if created {
-            if let (Some(db), Some(view)) = (self.db.as_mut(), self.board_view.as_mut()) {
-                if let Err(e) = view.link_branch(db, ticket, &repo, &name) {
-                    self.notify_error("Board", format!("The branch was created but could not be linked to the ticket:\n{e}"));
-                }
-            }
-            self.after_change(&repo);
-        }
+        let label = format!("Create branch {name}");
+        let follow = OpFollow::LinkTicketBranch { ticket, name: name.clone() };
+        self.spawn_repo_op(repo, &label, follow, move |repo| git::create_branch(repo, &name));
     }
 
     /// Shows a linked branch or commit in its repository's view.
@@ -796,7 +901,7 @@ impl AgencyApp {
                 if result.is_ok() {
                     created.push(dest);
                 }
-                let _ = tx.send(TaskMsg::Op { repo: repo.clone(), label: label.clone(), result });
+                let _ = tx.send(TaskMsg::Op { repo: repo.clone(), label: label.clone(), result, follow: OpFollow::None });
                 ctx.request_repaint();
             }
             let _ = tx.send(TaskMsg::WorktreesDone {
@@ -971,56 +1076,50 @@ impl AgencyApp {
     fn handle_repo_action(&mut self, action: Action) {
         let Some(view) = self.repo_view.as_mut() else { return };
         let repo = view.path.clone();
-        let result = match action {
-            Action::ReloadRepo => {
-                view.reload();
-                self.refresh_summary(repo);
-                return;
-            }
-            Action::LoadLog => {
-                view.load_log();
-                return;
-            }
-            Action::SelectCommit(hash) => {
-                view.select_commit(hash);
-                return;
-            }
-            Action::SelectFile(path, staged) => {
-                view.select_file(path, staged);
-                return;
-            }
-            Action::Stage(paths) => ("Stage", git::stage(&repo, &paths)),
-            Action::Unstage(paths) => ("Unstage", git::unstage(&repo, &paths)),
-            Action::Discard(file) => ("Discard", git::discard(&repo, &file)),
+        match action {
+            Action::ReloadRepo | Action::LoadLog => return self.spawn_repo_load(),
+            Action::SelectCommit(hash) => return view.select_commit(hash),
+            Action::SelectFile(path, staged) => return view.select_file(path, staged),
+            _ => {}
+        }
+        // One operation at a time per repository, so two never fight over git's index lock.
+        if self.running.get(&repo).copied().unwrap_or(0) > 0 {
+            self.toasts.push(ToastKind::Info, "Wait for the running git operation to finish");
+            return;
+        }
+        let none = OpFollow::None;
+        match action {
+            Action::Stage(paths) => self.spawn_repo_op(repo, "Stage", none, move |r| git::stage(r, &paths)),
+            Action::Unstage(paths) => self.spawn_repo_op(repo, "Unstage", none, move |r| git::unstage(r, &paths)),
+            Action::Discard(file) => self.spawn_repo_op(repo, "Discard", none, move |r| git::discard(r, &file)),
             Action::Commit => {
-                let r = git::commit(&repo, view.commit_msg.trim(), view.amend);
-                if r.is_ok() {
-                    view.commit_msg.clear();
-                    view.amend = false;
+                let (msg, amend) = (view.commit_msg.trim().to_string(), view.amend);
+                if msg.is_empty() {
+                    return;
                 }
-                ("Commit", r)
+                let follow = OpFollow::ClearCommitMsg(msg.clone());
+                let label = if amend { "Amend commit" } else { "Commit" };
+                self.spawn_repo_op(repo, label, follow, move |r| git::commit(r, &msg, amend));
             }
-            Action::Checkout(b) => ("Checkout", git::checkout(&repo, &b)),
-            Action::CheckoutRemote(b) => ("Checkout", git::checkout_remote(&repo, &b)),
+            Action::Checkout(b) => self.spawn_repo_op(repo, "Checkout", none, move |r| git::checkout(r, &b)),
+            Action::CheckoutRemote(b) => self.spawn_repo_op(repo, "Checkout", none, move |r| git::checkout_remote(r, &b)),
             Action::CreateBranch(b) => {
-                let r = git::create_branch(&repo, &b);
-                if r.is_ok() {
-                    view.new_branch.clear();
-                }
-                ("Create branch", r)
+                let follow = OpFollow::ClearNewBranch(b.clone());
+                self.spawn_repo_op(repo, "Create branch", follow, move |r| git::create_branch(r, &b));
             }
-            Action::DeleteBranch(b, force) => ("Delete branch", git::delete_branch(&repo, &b, force)),
-            Action::Merge(b) => ("Merge", git::merge(&repo, &b)),
-            Action::StashPush => ("Stash", git::stash_push(&repo)),
+            Action::DeleteBranch(b, force) => {
+                let follow = if force { none } else { OpFollow::OfferForceDelete(b.clone()) };
+                self.spawn_repo_op(repo, "Delete branch", follow, move |r| git::delete_branch(r, &b, force));
+            }
+            Action::Merge(b) => self.spawn_repo_op(repo, "Merge", none, move |r| git::merge(r, &b)),
+            Action::StashPush => self.spawn_repo_op(repo, "Stash", none, git::stash_push),
             Action::StashApply(s, pop) => {
-                (if pop { "Stash pop" } else { "Stash apply" }, git::stash_apply(&repo, &s, pop))
+                let label = if pop { "Stash pop" } else { "Stash apply" };
+                self.spawn_repo_op(repo, label, none, move |r| git::stash_apply(r, &s, pop));
             }
-            Action::StashDrop(s) => ("Stash drop", git::stash_drop(&repo, &s)),
-            _ => return,
-        };
-        let (label, r) = result;
-        self.record(&repo, label, r);
-        self.after_change(&repo);
+            Action::StashDrop(s) => self.spawn_repo_op(repo, "Stash drop", none, move |r| git::stash_drop(r, &s)),
+            _ => {}
+        }
     }
 
     // ------------------------------------------------------------------- UI
@@ -1593,7 +1692,10 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, 
                 }
             }
             if busy {
+                ui.spinner().on_hover_text("A git operation is running");
+            } else if view.loading {
                 ui.spinner();
+                ui.weak("Loading…");
             }
         });
         ui.weak(path.display().to_string());
@@ -1601,7 +1703,7 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, 
             ui.colored_label(pal().red, e);
         }
         ui.horizontal(|ui| {
-            if ui.button("Refresh").clicked() {
+            if ui.add_enabled(!view.loading, egui::Button::new("Refresh")).clicked() {
                 acts.push(Action::ReloadRepo);
             }
             for op in [RemoteOp::Fetch, RemoteOp::Pull, RemoteOp::Push] {
@@ -1609,7 +1711,7 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, 
                     acts.push(Action::Remote(path.clone(), op));
                 }
             }
-            if ui.button("Stash").on_hover_text("Stash all changes, including untracked files").clicked() {
+            if ui.add_enabled(!busy, egui::Button::new("Stash")).on_hover_text("Stash all changes, including untracked files").clicked() {
                 acts.push(Action::StashPush);
             }
             if ui.button("Open folder").clicked() {
@@ -1639,9 +1741,9 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, 
         ui.add_space(2.0);
     });
     match view.tab {
-        Tab::History => history_ui(ui, view, acts),
-        Tab::Changes => changes_ui(ui, view, acts),
-        Tab::Branches => branches_ui(ui, view, acts),
+        Tab::History => history_ui(ui, view, busy, acts),
+        Tab::Changes => changes_ui(ui, view, busy, acts),
+        Tab::Branches => branches_ui(ui, view, busy, acts),
         Tab::Terminal => terminal_tab_ui(ui, &path, terms, acts),
     }
 }
@@ -1712,7 +1814,7 @@ fn shell_title(title: &str) -> String {
     t.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(t).to_string()
 }
 
-fn history_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
+fn history_ui(ui: &mut egui::Ui, view: &mut RepoView, busy: bool, acts: &mut Vec<Action>) {
     egui::TopBottomPanel::top("history_controls").show_inside(ui, |ui| {
         ui.horizontal(|ui| {
             if ui.checkbox(&mut view.log_all, "All branches").changed() {
@@ -1755,7 +1857,14 @@ fn history_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
             return;
         }
         if view.log.is_empty() {
-            ui.weak("No commits yet.");
+            if view.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Reading history…");
+                });
+            } else {
+                widgets::empty_state(ui, "No commits yet", "Commits appear here once you make the first one.");
+            }
             return;
         }
         let needle = view.filter.trim().to_lowercase();
@@ -1800,7 +1909,7 @@ fn history_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
                                     ui.ctx().copy_text(hash.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("Check out this commit (detached)").clicked() {
+                                if ui.add_enabled(!busy, egui::Button::new("Check out this commit (detached)")).clicked() {
                                     acts.push(Action::Checkout(hash.clone()));
                                     ui.close_menu();
                                 }
@@ -1847,7 +1956,7 @@ fn log_row(line: &LogLine, font: &FontId, bg: Option<Color32>, text: Color32, we
     job
 }
 
-fn changes_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
+fn changes_ui(ui: &mut egui::Ui, view: &mut RepoView, busy: bool, acts: &mut Vec<Action>) {
     let files = view.status.as_ref().map(|s| s.files.clone()).unwrap_or_default();
     let staged: Vec<&FileStatus> = files.iter().filter(|f| f.has_staged()).collect();
     let unstaged: Vec<&FileStatus> = files.iter().filter(|f| f.has_unstaged()).collect();
@@ -1858,21 +1967,41 @@ fn changes_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
         .show_inside(ui, |ui| {
             egui::TopBottomPanel::bottom("commit_box").show_inside(ui, |ui| {
                 ui.add_space(4.0);
+                let can_commit = !busy && !view.commit_msg.trim().is_empty() && (!staged.is_empty() || view.amend);
+                // Taken before the text box sees it, so Ctrl+Enter doesn't also add a newline.
+                let msg_id = egui::Id::new("commit_msg");
+                if ui.memory(|m| m.has_focus(msg_id))
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+                    && can_commit
+                {
+                    acts.push(Action::Commit);
+                }
                 ui.add(
                     egui::TextEdit::multiline(&mut view.commit_msg)
-                        .hint_text("Commit message")
+                        .id(msg_id)
+                        .hint_text("Commit message (Ctrl+Enter to commit)")
                         .desired_rows(4)
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
-                    let can_commit = !view.commit_msg.trim().is_empty() && (!staged.is_empty() || view.amend);
                     let label = if view.amend {
                         "Amend last commit".to_string()
                     } else {
                         format!("Commit {} file(s)", staged.len())
                     };
-                    if ui.add_enabled(can_commit, egui::Button::new(label)).clicked() {
+                    let button = ui.add_enabled(can_commit, egui::Button::new(label));
+                    let why = if busy {
+                        "Wait for the running git operation"
+                    } else if view.commit_msg.trim().is_empty() {
+                        "Write a commit message first"
+                    } else {
+                        "Stage some changes first"
+                    };
+                    if button.on_disabled_hover_text(why).clicked() {
                         acts.push(Action::Commit);
+                    }
+                    if busy {
+                        ui.spinner();
                     }
                     ui.checkbox(&mut view.amend, "Amend");
                 });
@@ -1881,26 +2010,33 @@ fn changes_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(format!("Staged ({})", staged.len()));
-                    if !staged.is_empty() && ui.small_button("Unstage all").clicked() {
+                    if !staged.is_empty() && ui.add_enabled(!busy, egui::Button::new("Unstage all").small()).clicked() {
                         acts.push(Action::Unstage(staged.iter().map(|f| f.path.clone()).collect()));
                     }
                 });
                 for f in &staged {
-                    file_row(ui, f, true, view.selected_file.as_ref(), acts);
+                    file_row(ui, f, true, view.selected_file.as_ref(), busy, acts);
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.strong(format!("Unstaged ({})", unstaged.len()));
-                    if !unstaged.is_empty() && ui.small_button("Stage all").clicked() {
+                    if !unstaged.is_empty() && ui.add_enabled(!busy, egui::Button::new("Stage all").small()).clicked() {
                         acts.push(Action::Stage(unstaged.iter().map(|f| f.path.clone()).collect()));
                     }
                 });
                 for f in &unstaged {
-                    file_row(ui, f, false, view.selected_file.as_ref(), acts);
+                    file_row(ui, f, false, view.selected_file.as_ref(), busy, acts);
                 }
                 if files.is_empty() {
                     ui.add_space(10.0);
-                    ui.weak("Working tree clean.");
+                    if view.loading && view.status.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("Reading status…");
+                        });
+                    } else {
+                        widgets::empty_hint(ui, "Working tree clean: nothing to commit.");
+                    }
                 }
             });
         });
@@ -1924,14 +2060,15 @@ fn file_row(
     f: &FileStatus,
     staged: bool,
     selected: Option<&(String, bool)>,
+    busy: bool,
     acts: &mut Vec<Action>,
 ) {
     ui.horizontal(|ui| {
         if staged {
-            if ui.small_button(" - ").on_hover_text("Unstage").clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(" - ").small()).on_hover_text("Unstage").clicked() {
                 acts.push(Action::Unstage(vec![f.path.clone()]));
             }
-        } else if ui.small_button(" + ").on_hover_text("Stage").clicked() {
+        } else if ui.add_enabled(!busy, egui::Button::new(" + ").small()).on_hover_text("Stage").clicked() {
             acts.push(Action::Stage(vec![f.path.clone()]));
         }
         let code = if f.conflicted {
@@ -1952,7 +2089,9 @@ fn file_row(
             acts.push(Action::SelectFile(f.path.clone(), staged));
         }
         resp.context_menu(|ui| {
-            if staged {
+            if busy {
+                ui.weak("A git operation is running…");
+            } else if staged {
                 if ui.button("Unstage").clicked() {
                     acts.push(Action::Unstage(vec![f.path.clone()]));
                     ui.close_menu();
@@ -1980,7 +2119,7 @@ fn file_row(
     });
 }
 
-fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
+fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, busy: bool, acts: &mut Vec<Action>) {
     egui::CentralPanel::default().show_inside(ui, |ui| {
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1989,6 +2128,7 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
                 let name = view.new_branch.trim().to_string();
                 let valid = !name.is_empty() && !name.contains(char::is_whitespace);
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let valid = valid && !busy;
                 if (ui.add_enabled(valid, egui::Button::new("Create & check out")).clicked() || enter) && valid {
                     acts.push(Action::CreateBranch(name));
                 }
@@ -2015,6 +2155,9 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
                     ui.weak(&b.date);
                     ui.label(truncate(&b.subject, 60));
                     ui.horizontal(|ui| {
+                        if busy {
+                            ui.disable();
+                        }
                         if !b.is_head {
                             if ui.small_button("Check out").clicked() {
                                 acts.push(Action::Checkout(b.name.clone()));
@@ -2045,6 +2188,9 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
 
             ui.add_space(12.0);
             ui.heading("Remote branches");
+            if !view.branches.iter().any(|b| b.is_remote) {
+                widgets::empty_hint(ui, "No remote branches. Add a remote and fetch to see them here.");
+            }
             egui::Grid::new("remote_branches").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                 for b in view.branches.iter().filter(|b| b.is_remote) {
                     ui.label(RichText::new(&b.name).monospace().color(pal().magenta));
@@ -2052,6 +2198,9 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
                     ui.weak(&b.date);
                     ui.label(truncate(&b.subject, 60));
                     ui.horizontal(|ui| {
+                        if busy {
+                            ui.disable();
+                        }
                         if ui.small_button("Check out").on_hover_text("Create a local tracking branch").clicked() {
                             acts.push(Action::CheckoutRemote(b.name.clone()));
                         }
@@ -2070,11 +2219,17 @@ fn branches_ui(ui: &mut egui::Ui, view: &mut RepoView, acts: &mut Vec<Action>) {
 
             ui.add_space(12.0);
             ui.heading(format!("Stashes ({})", view.stashes.len()));
+            if view.stashes.is_empty() {
+                widgets::empty_hint(ui, "No stashes. Use Stash in the toolbar to set changes aside.");
+            }
             egui::Grid::new("stashes").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                 for s in &view.stashes {
                     ui.monospace(&s.name);
                     ui.label(&s.subject);
                     ui.horizontal(|ui| {
+                        if busy {
+                            ui.disable();
+                        }
                         if ui.small_button("Apply").clicked() {
                             acts.push(Action::StashApply(s.name.clone(), false));
                         }

@@ -425,6 +425,12 @@ pub fn delete_branch(repo: &Path, name: &str, force: bool) -> Result<String, Str
     run_op(repo, &["branch", if force { "-D" } else { "-d" }, name])
 }
 
+/// Local branches whose commits are all reachable from HEAD.
+pub fn merged_branches(repo: &Path) -> Result<Vec<String>, String> {
+    let out = run(repo, &["branch", "--merged", "HEAD", "--format=%(refname:short)"])?;
+    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
 pub fn merge(repo: &Path, branch: &str) -> Result<String, String> {
     run_op(repo, &["merge", "--no-edit", branch])
 }
@@ -648,6 +654,7 @@ mod tests {
         let br = branches(&repo).unwrap();
         assert!(br.iter().any(|b| b.name == "main" && b.is_head && !b.is_remote));
         assert!(br.iter().any(|b| b.name == "feature/x" && !b.is_head));
+        assert!(merged_branches(&repo).unwrap().contains(&"feature/x".to_string()));
         delete_branch(&repo, "feature/x", false).unwrap();
 
         // Worktrees: a new branch per working tree, from HEAD or a named start point.
