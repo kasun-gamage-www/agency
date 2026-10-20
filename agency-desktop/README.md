@@ -10,16 +10,16 @@ A native desktop app (Rust + egui) for managing several git repositories as mult
 - **History**: commit graph across all branches or the current one, with filtering by message, author, hash or ref. Click a commit to see the full `git show` with a coloured diff. Right-click to copy its hash or check it out.
 - **Changes**: staged and unstaged file lists with per-file diffs. You can stage or unstage one file or all of them, discard changes (asks first), and commit or amend.
 - **Branches**: check out local or remote branches (remote ones get a tracking branch), create a branch, merge into the current branch, and delete a branch. Stash, then apply, pop or drop stashes.
-- **Worktrees**: **New worktree…** on a project (or **Worktree…** under it in the sidebar) creates one new branch as a `git worktree` in every repository you tick, at `<location>/<name>/<repo>`. A project with a single repository (a monorepo) shows no picker, and **New worktree…** in a repository's context menu or page header does the same for just that repository. The location defaults to a `z-work-trees` folder beside the repositories; you can change it per project, pick it with **Browse…**, or **Save as default** for every project. A relative location is resolved against each repository's parent folder, an absolute one is used as given. Optionally choose a start point (branch, tag or commit; blank uses each repository's current HEAD), tick **Fetch first** to fetch before creating, and have the new worktrees added to the workspace as a new project named `<project> – <name>` (or `<repo> – <name>`), which is then opened. The branch never tracks its start point, so the first push publishes it as `origin/<name>`. Each repository reports to the Activity panel on its own; a repository whose branch or folder already exists fails without stopping the others.
+- **Worktrees**: **New worktree…** on a project (or in its **⋯** menu in the sidebar) creates one new branch as a `git worktree` in every repository you tick, at `<location>/<name>/<repo>`. A project with a single repository (a monorepo) shows no picker, and **New worktree…** in a repository's context menu or page header does the same for just that repository. The location defaults to a `z-work-trees` folder beside the repositories; you can change it per project, pick it with **Browse…**, or **Save as default** for every project. A relative location is resolved against each repository's parent folder, an absolute one is used as given. Optionally choose a start point (branch, tag or commit; blank uses each repository's current HEAD), tick **Fetch first** to fetch before creating, and have the new worktrees added to the workspace as a new project named `<project> – <name>` (or `<repo> – <name>`), which is then opened. The branch never tracks its start point, so the first push publishes it as `origin/<name>`. Each repository reports to the Activity panel on its own, and a toast sums up the batch ("Created 3 of 4 worktrees"); a repository whose branch or folder already exists fails without stopping the others.
 - **Project graph**: **Graph** (beside Overview and Board) draws each repository's main checkout as the root node and every worktree branch as a node growing from it. A branch checked out as a worktree in several repositories is one node listing each of them with commits ahead/behind main and changed files; detached, locked and missing (prunable) worktrees are marked. Click a repository to open that worktree, or right-click it for its terminal or folder. Drag to pan, scroll or pinch to zoom, **Fit view** to show everything; the graph refreshes after **New worktree…**.
 - **Project boards**: every project has an agile board, opened from **Board** under the project in the sidebar.
   - **Board view**: kanban columns of ticket cards. Drag cards between and within columns, and drag column headers to reorder them. Columns can be collapsed.
-  - **List view**: a table you can sort and group (by status, priority, type or assignee). Edit status, priority and title inline. Ctrl+click or Ctrl+A to select rows, then move, re-prioritise, assign, label, archive or delete them together.
-  - **Tickets** have a key (e.g. `AD-12`), title, Markdown description, type, priority, assignee, estimate, due date, labels, checklist, comments, linked branches and commits, and an activity history. Click a card to edit it in the side panel.
+  - **List view**: a table you can sort and group (by status, priority, type or assignee). Edit status, priority and title inline. Ctrl+click or Ctrl+A to select rows, then move, re-prioritise, retype, label, archive or delete them together.
+  - **Tickets** have a key (e.g. `AD-12`), title, Markdown description, type, priority, assignee, estimate, due date, labels, checklist, comments, linked branches and commits, and an activity history. Click a card to edit it in the side panel; click a checklist item's text to edit it. Field edits are saved when you switch tickets, and unsaved description, comment or checklist text asks before it is discarded.
   - **Columns** are customisable in **⚙ Settings** or from each column's ⋯ menu. You can add, rename, recolour, reorder, archive or delete them; set WIP limits; mark "done" columns; and change the ticket key prefix and manage labels.
   - **Search and filters**: full-text search (Ctrl+F or `/`) plus filter chips for labels, priority, type, assignee and overdue tickets, in both views.
-  - **Git**: branches and commits that mention a ticket key are linked to that ticket automatically, when the board opens or on **⎇ Sync git**. **Create branch** in the ticket panel makes and checks out `AD-12-short-title`. Click a link to open it in the repo view.
-  - **Undo** (Ctrl+Z) covers creating, moving, editing, labelling and deleting tickets, including bulk changes.
+  - **Git**: branches and commits that mention a ticket key are linked to that ticket automatically, when the board opens or on **🔀 Sync git**. **Create branch** in the ticket panel makes and checks out `AD-12-short-title`. Click a link to open it in the repo view.
+  - **Undo** (Ctrl+Z, or the toast's Undo button) covers creating, moving, editing, labelling, archiving and deleting tickets, removing checklist items, and bulk changes.
   - **Keyboard shortcuts**:
     - `N`: new ticket
     - `V`: switch views
@@ -27,8 +27,12 @@ A native desktop app (Rust + egui) for managing several git repositories as mult
     - `Delete`: delete the open ticket
     - `F5`: refresh
     - `?`: list all shortcuts
-  - Each project's view mode, collapsed columns, and list sorting and grouping are remembered between sessions.
-- Fetch, pull and push run in background threads, so the UI never freezes. Results go to the **Activity** panel, and errors appear in a dialog.
+  - Each project's view mode, collapsed columns, filter chips, and list sorting and grouping are remembered between sessions. Search runs after a short pause in typing, or on Enter.
+- **Responsive**: opening a repository or board, and every git operation (fetch, pull, push, stage, commit, checkout, merge, branch, stash), runs on a background thread with a spinner, so the UI never freezes. One operation runs at a time per repository.
+- **Feedback**: toasts in the bottom-right corner say what each action did. Errors stay longer and link to their full output in the **Activity** panel, whose button counts failures you haven't seen. Deleting an unmerged branch offers **Force delete**.
+- **Dialogs** are modal: Esc cancels, Enter confirms, and the confirm button names the action (red only when data is lost).
+- **Navigation**: the app reopens the page that was open last. A repository opened from a project shows a link back to it. Ctrl+Enter commits from the message box. The terminal takes focus when clicked; Shift+Esc or Ctrl+Tab leaves it.
+- **Light and dark themes** follow the system setting, with status colours tuned for each.
 
 The app runs the `git` CLI you already have installed, so your existing credentials, SSH keys and config are used. `git` must be on `PATH`.
 
@@ -67,4 +71,7 @@ Project boards (columns, tickets, labels, checklists, comments, activity) are st
 | `src/columns.rs` | Column menus, board settings and label management |
 | `src/filter.rs` | Search box and filter chips |
 | `src/worktree.rs` | New-worktree dialog, branch-name validation and destination path helpers, with tests |
+| `src/theme.rs` | Light and dark colour palette, fonts and spacing |
+| `src/toast.rs` | Toast notifications |
+| `src/widgets.rs` | Shared modal dialogs, empty states and banners |
 | `src/worktree_graph.rs` | Project Graph: loads worktrees, groups them by branch, lays out and draws the nodes. Emits `GraphAction`s |
