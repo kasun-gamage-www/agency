@@ -123,7 +123,9 @@ fn header(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
                     acts.push(confirm_delete(t));
                     ui.close_menu();
                 }
-            });
+            })
+            .response
+            .on_hover_text("More actions");
             if t.archived && ui.button("Restore").clicked() {
                 acts.push(BoardAction::UpdateTicket(Ticket { archived: false, ..ed.draft.clone() }));
             }
@@ -530,6 +532,9 @@ fn activity(ui: &mut egui::Ui, ed: &Editor) {
     egui::CollapsingHeader::new(RichText::new(format!("Activity ({})", ed.detail.activity.len())).strong())
         .id_salt(("activity", ed.ticket_id()))
         .show(ui, |ui| {
+            if ed.detail.activity.is_empty() {
+                crate::widgets::empty_hint(ui, "No changes recorded yet.");
+            }
             for a in &ed.detail.activity {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&a.detail);

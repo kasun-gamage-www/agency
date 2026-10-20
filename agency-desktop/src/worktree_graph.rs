@@ -284,8 +284,14 @@ fn edge(from: Pos2, to: Pos2, color: Color32) -> egui::Shape {
 fn root_node(ui: &mut egui::Ui, graph: &Graph, acts: &mut Vec<GraphAction>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("●").color(pal().blue));
-        ui.strong("main");
-        ui.weak("each repository's own checkout");
+        // Name the branch when every checkout is on the same one; otherwise each row shows its own.
+        let mut branches = graph.root.iter().filter(|r| r.error.is_none()).map(|r| r.branch.as_str());
+        let first = branches.next();
+        match first.filter(|b| branches.all(|o| o == *b)) {
+            Some(branch) => ui.strong(branch),
+            None => ui.strong("Main checkouts"),
+        };
+        ui.weak("each repository's own folder");
     });
     ui.separator();
     for row in &graph.root {

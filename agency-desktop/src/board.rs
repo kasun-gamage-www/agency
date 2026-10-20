@@ -8,7 +8,7 @@ use crate::db::{
 };
 use crate::filter::{self, Filter};
 use crate::theme::palette as pal;
-use crate::widgets::ConfirmSpec;
+use crate::widgets::{self, ConfirmSpec};
 use crate::store::Project;
 use crate::ticket_list::{self, ListPrefs, ListState};
 use crate::ticket_panel::{self, Editor};
@@ -490,14 +490,19 @@ pub fn board_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAct
             !t.archived && view.column_visible(t.column_id) && view.filter.matches(&view.data, t)
         });
     if columns.is_empty() {
-        ticket_list::empty_state(ui, "No columns", "Add a column on the right, or restore one in ⚙ Settings.");
+        widgets::empty_state(ui, "No columns", "Add a column on the right, or restore one in ⚙ Settings.");
     } else if view.data.tickets.is_empty() {
-        ui.weak("This board is empty. Press N or \"+ Add ticket\" to create a ticket, drag cards between \
-                 columns, and use ⚙ Settings to rename, recolour or add columns. Press ? for shortcuts.");
-        ui.add_space(4.0);
-    } else if none_match {
-        ui.weak("No tickets match the search and filters.");
-        ui.add_space(4.0);
+        let text = "This board is empty. Drag cards between columns once you have some, and use ⚙ Settings \
+                    to rename, recolour or add columns. Press ? for shortcuts.";
+        if widgets::banner(ui, text, Some("New ticket (N)")) {
+            view.start_new_ticket();
+        }
+    } else if none_match && widgets::banner(ui, "No tickets match the search and filters.", Some("Clear filters")) {
+        let had_query = view.filter.hits.is_some();
+        view.filter.clear();
+        if had_query {
+            acts.push(BoardAction::Search(String::new()));
+        }
     }
 
     egui::ScrollArea::horizontal().id_salt("board_columns").auto_shrink([false, false]).show(ui, |ui| {

@@ -31,6 +31,40 @@ enum Selection {
     Repo(PathBuf),
 }
 
+/// The ⋯ menu with a project's less frequent actions, in the sidebar and the page header.
+fn project_menu(ui: &mut egui::Ui, i: usize, has_repos: bool, acts: &mut Vec<Action>) {
+    ui.menu_button("⋯", |ui| {
+        if ui.button("Choose repositories…").clicked() {
+            acts.push(Action::OpenManage(i));
+            ui.close_menu();
+        }
+        if ui.button("Add repository…").clicked() {
+            acts.push(Action::AddRepos(Some(i)));
+            ui.close_menu();
+        }
+        let worktree = ui.add_enabled(has_repos, egui::Button::new("New worktree…"));
+        if worktree
+            .on_hover_text("Create one branch as a git worktree in the project's repositories")
+            .on_disabled_hover_text("Add a repository first")
+            .clicked()
+        {
+            acts.push(Action::OpenWorktree { project: Some(i), repo: None });
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Rename…").clicked() {
+            acts.push(Action::OpenRename(i));
+            ui.close_menu();
+        }
+        if ui.button(RichText::new("Delete project…").color(pal().red)).clicked() {
+            acts.push(Action::AskDeleteProject(i));
+            ui.close_menu();
+        }
+    })
+    .response
+    .on_hover_text("Project actions");
+}
+
 /// The modes of a project page, in switcher order.
 fn project_modes(i: usize) -> [(Selection, &'static str); 3] {
     [(Selection::Project(i), "Overview"), (Selection::Board(i), "Board"), (Selection::Graph(i), "Graph")]
@@ -1199,11 +1233,15 @@ impl AgencyApp {
     fn activity_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong("Activity");
-            if ui.small_button("Clear").clicked() {
+            if ui.add_enabled(!self.activity.is_empty(), egui::Button::new("Clear").small()).clicked() {
                 self.activity.clear();
+                self.unseen_errors = 0;
             }
         });
         egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            if self.activity.is_empty() {
+                widgets::empty_hint(ui, "Nothing yet. Fetches, commits and other git operations are listed here with their output.");
+            }
             for e in &self.activity {
                 let mark = if e.ok { RichText::new("OK ").color(pal().green) } else { RichText::new("ERR").color(pal().red) };
                 ui.horizontal(|ui| {
@@ -1359,7 +1397,7 @@ impl AgencyApp {
             ui.separator();
             Self::sidebar_section(ui, "repos", "Repositories", "Add repository", Action::AddRepos(None), acts, |ui, acts| {
                 if self.store.repos.is_empty() {
-                    ui.weak("Add a repository to get started.");
+                    widgets::empty_hint(ui, "Add a repository to get started.");
                 }
                 for repo in &self.store.repos {
                     self.repo_entry(ui, repo, None, acts);
@@ -1370,7 +1408,7 @@ impl AgencyApp {
 
     fn project_list(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         if self.store.projects.is_empty() {
-            ui.weak("No projects yet.");
+            widgets::empty_hint(ui, "No projects yet. A project groups repositories and gives them a board.");
         }
         for (i, project) in self.store.projects.iter().enumerate() {
             let title = format!("{}  ({})", project.name, project.repos.len());
@@ -1378,48 +1416,92 @@ impl AgencyApp {
                 .id_salt(("project", i))
                 .default_open(true)
                 .show(ui, |ui| {
-                    for (sel, label) in project_modes(i) {
-                        if ui.selectable_label(self.selection == sel, label).clicked() {
-                            acts.push(Action::Select(sel));
+                    ui.horizontal(|ui| {
+                        for (sel, label) in project_modes(i) {
+                            if ui.selectable_label(self.selection == sel, label).clicked() {
+                                acts.push(Action::Select(sel));
+                            }
                         }
+                        project_menu(ui, i, !project.repos.is_empty(), acts);
+                    });
+                    if project.repos.is_empty() {
+                        widgets::empty_hint(ui, "No repositories. Use ⋯ to add some.");
                     }
                     for repo in &project.repos {
                         self.repo_entry(ui, repo, Some(i), acts);
                     }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Repos…").on_hover_text("Choose repositories").clicked() {
-                            acts.push(Action::OpenManage(i));
-                        }
-                        let hint = "Create one branch as a git worktree in the project's repositories";
-                        if ui.small_button("Worktree…").on_hover_text(hint).clicked() {
-                            acts.push(Action::OpenWorktree { project: Some(i), repo: None });
-                        }
-                        if ui.small_button("Rename").clicked() {
-                            acts.push(Action::OpenRename(i));
-                        }
-                        if ui.small_button("Delete").clicked() {
-                            acts.push(Action::AskDeleteProject(i));
-                        }
-                    });
                 });
         }
     }
 
     fn welcome(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.25);
-            ui.heading("Welcome to Agency Desktop");
+            ui.add_space(ui.available_height() * 0.18);
+            ui.heading(RichText::new("Welcome to Agency Desktop").size(26.0));
             ui.label("Group related git repositories into projects and work with them side by side.");
-            ui.add_space(12.0);
-            if ui.button("Add a repository…").clicked() {
-                acts.push(Action::AddRepos(None));
-            }
-            if ui.button("Scan a folder for repositories…").clicked() {
-                acts.push(Action::ScanFolder(None));
-            }
-            if ui.button("Create a project").clicked() {
-                acts.push(Action::OpenNewProject);
-            }
+            ui.add_space(20.0);
+        });
+        let has_repos = !self.store.repos.is_empty();
+        let has_projects = !self.store.projects.is_empty();
+        // Steps already done are ticked, so the next one stands out.
+        let steps: [(&str, &str, bool); 3] = [
+            ("Add your repositories", "Pick folders one by one, or scan a folder for every repository in it.", has_repos),
+            ("Group them into a project", "A project shows its repositories' status together and gets a board.", has_projects),
+            ("Plan and branch", "Track work on the Board, then create matching worktrees across repositories from the Graph.", false),
+        ];
+        let width = 520.0_f32.min(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                for (n, (title, hint, done)) in steps.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let mark = if *done { RichText::new("✔").color(pal().green) } else { RichText::new(format!("{}", n + 1)).strong() };
+                        ui.label(mark.size(18.0));
+                        ui.vertical(|ui| {
+                            let title = RichText::new(*title).strong();
+                            ui.label(if *done { title.weak() } else { title });
+                            ui.weak(*hint);
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if !has_repos {
+                        if ui.add(widgets::primary_button("Add a repository…", false)).clicked() {
+                            acts.push(Action::AddRepos(None));
+                        }
+                        if ui.button("Scan a folder…").clicked() {
+                            acts.push(Action::ScanFolder(None));
+                        }
+                    } else if !has_projects {
+                        if ui.add(widgets::primary_button("Create a project", false)).clicked() {
+                            acts.push(Action::OpenNewProject);
+                        }
+                        if ui.button("Add more repositories…").clicked() {
+                            acts.push(Action::AddRepos(None));
+                        }
+                    } else {
+                        ui.weak("Pick a project or repository in the sidebar to begin.");
+                    }
+                });
+                if has_projects {
+                    ui.add_space(12.0);
+                    ui.strong("Projects");
+                    for (i, p) in self.store.projects.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.link(&p.name).clicked() {
+                                acts.push(Action::Select(Selection::Project(i)));
+                            }
+                            ui.weak(format!("{} repositories", p.repos.len()));
+                            if ui.small_button("Board").clicked() {
+                                acts.push(Action::Select(Selection::Board(i)));
+                            }
+                        });
+                    }
+                }
+            });
         });
     }
 
@@ -1435,6 +1517,8 @@ impl AgencyApp {
                     acts.push(Action::Select(sel));
                 }
             }
+            ui.separator();
+            project_menu(ui, i, !project.repos.is_empty(), acts);
         });
     }
 
@@ -1513,17 +1597,23 @@ impl AgencyApp {
         });
         ui.separator();
         if project.repos.is_empty() {
-            ui.label("This project has no repositories yet. Use \"Add repository…\" or \"Repos…\" in the sidebar.");
+            let hint = "Add the git repositories that make up this project to see their status side by side.";
+            match widgets::empty_state_action(ui, "No repositories yet", hint, &["Add repository…", "Choose from the workspace…"]) {
+                Some(0) => acts.push(Action::AddRepos(Some(i))),
+                Some(_) => acts.push(Action::OpenManage(i)),
+                None => {}
+            }
             return;
         }
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("project_grid").striped(true).num_columns(6).spacing([16.0, 6.0]).show(ui, |ui| {
-                for h in ["Repository", "Branch", "Sync", "Changes", "Path", ""] {
+            egui::Grid::new("project_grid").striped(true).num_columns(5).spacing([16.0, 6.0]).show(ui, |ui| {
+                for h in ["Repository", "Branch", "Sync", "Changes", ""] {
                     ui.strong(h);
                 }
                 ui.end_row();
                 for repo in &project.repos {
-                    if ui.link(RichText::new(repo_name(repo)).strong()).clicked() {
+                    let link = ui.link(RichText::new(repo_name(repo)).strong());
+                    if link.on_hover_text(repo.display().to_string()).clicked() {
                         acts.push(Action::Select(Selection::Repo(repo.clone())));
                     }
                     match self.summaries.get(repo) {
@@ -1562,7 +1652,6 @@ impl AgencyApp {
                             }
                         }
                     }
-                    ui.weak(repo.display().to_string());
                     ui.horizontal(|ui| {
                         if self.running.get(repo).copied().unwrap_or(0) > 0 {
                             ui.spinner();

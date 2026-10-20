@@ -57,7 +57,7 @@ impl Filter {
             && (!self.overdue || is_overdue(data, t))
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Filter::default();
     }
 }

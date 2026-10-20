@@ -145,22 +145,39 @@ pub fn empty_state_action(ui: &mut egui::Ui, title: &str, hint: &str, buttons: &
             ui.add_space(4.0);
             ui.weak(hint);
         }
+        // Stacked rather than in a row, which `vertical_centered` can centre exactly.
         if !buttons.is_empty() {
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                // Centre the row of buttons under the text.
-                let widths: f32 = buttons.iter().map(|b| b.len() as f32 * 7.5 + 24.0).sum();
-                ui.add_space(((ui.available_width() - widths) / 2.0).max(0.0));
-                for (i, b) in buttons.iter().enumerate() {
-                    let button = if i == 0 { primary_button(b, false) } else { egui::Button::new(*b) };
-                    if ui.add(button).clicked() {
-                        clicked = Some(i);
-                    }
-                }
-            });
+        }
+        for (i, b) in buttons.iter().enumerate() {
+            let button = if i == 0 { primary_button(b, false) } else { egui::Button::new(*b) };
+            if ui.add(button).clicked() {
+                clicked = Some(i);
+            }
         }
         ui.add_space(40.0);
     });
+    clicked
+}
+
+/// A tinted strip with a hint and an optional button. Returns true when the button is clicked.
+pub fn banner(ui: &mut egui::Ui, text: &str, button: Option<&str>) -> bool {
+    let mut clicked = false;
+    egui::Frame::new()
+        .fill(pal().blue.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0_f32, pal().blue.gamma_multiply(0.4)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("ℹ").color(pal().blue));
+                ui.add(egui::Label::new(text).wrap());
+                if let Some(label) = button {
+                    clicked = ui.button(label).clicked();
+                }
+            });
+        });
+    ui.add_space(6.0);
     clicked
 }
 

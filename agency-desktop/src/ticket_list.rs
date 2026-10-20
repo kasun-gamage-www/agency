@@ -111,15 +111,6 @@ enum Row<'a> {
     Ticket(&'a Ticket),
 }
 
-pub(crate) fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {
-    ui.add_space(48.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new(title).heading().weak());
-        ui.add_space(4.0);
-        ui.weak(hint);
-    });
-}
-
 /// Ticket ids in the order the list shows them.
 pub(crate) fn visible_ids(view: &BoardView) -> Vec<i64> {
     build_rows(&view.data, &view.list, &view.filter)
@@ -159,7 +150,7 @@ pub fn list_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardActi
         } else {
             ("Nothing to show", "Every ticket is archived. Tick \"Show archived\" to see them.")
         };
-        empty_state(ui, title, hint);
+        crate::widgets::empty_state(ui, title, hint);
         return;
     }
 

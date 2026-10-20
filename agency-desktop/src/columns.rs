@@ -219,10 +219,10 @@ fn settings_window(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData,
                         BoardAction::UpdateColumn(c)
                     };
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).clicked() {
+                        if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).on_hover_text("Move left on the board").clicked() {
                             acts.push(BoardAction::MoveColumn { column: column.id, before: Some(data.columns[i - 1].id) });
                         }
-                        if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).clicked() {
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).on_hover_text("Move right on the board").clicked() {
                             acts.push(BoardAction::MoveColumn { column: column.id, before: data.columns.get(i + 2).map(|c| c.id) });
                         }
                     });
@@ -231,7 +231,9 @@ fn settings_window(ctx: &egui::Context, state: &mut ColumnsUi, data: &BoardData,
                             acts.push(update(&|c| c.color = color));
                             ui.close_menu();
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Change colour");
 
                     let id = Id::new(("column_name", column.id));
                     let name = settings.names.entry(column.id).or_default();
@@ -296,7 +298,9 @@ fn labels_section(ui: &mut egui::Ui, settings: &mut Settings, data: &BoardData, 
                     acts.push(BoardAction::UpdateLabel(Label { color, ..label.clone() }));
                     ui.close_menu();
                 }
-            });
+            })
+            .response
+            .on_hover_text("Change colour");
             let id = Id::new(("label_name", label.id));
             let name = settings.label_names.entry(label.id).or_default();
             if !ui.memory(|m| m.has_focus(id)) {
@@ -389,7 +393,8 @@ fn swatches(ui: &mut egui::Ui, current: u32) -> Option<u32> {
         for color in PALETTE {
             let mark = if color == current { "▣" } else { "■" };
             let button = egui::Button::new(RichText::new(mark).size(18.0).color(rgb(color))).frame(false);
-            if ui.add(button).clicked() && color != current {
+            let hint = if color == current { format!("#{color:06X} (current)") } else { format!("#{color:06X}") };
+            if ui.add(button).on_hover_text(hint).clicked() && color != current {
                 picked = Some(color);
             }
         }
