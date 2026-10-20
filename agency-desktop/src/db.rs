@@ -898,6 +898,23 @@ impl Db {
         Ok(())
     }
 
+    pub fn checklist_item(&self, id: i64) -> Result<ChecklistItem> {
+        Ok(self.conn.query_row(
+            "SELECT id, ticket_id, text, done, rank FROM checklist_items WHERE id = ?1",
+            [id],
+            |r| Ok(ChecklistItem { id: r.get(0)?, ticket_id: r.get(1)?, text: r.get(2)?, done: r.get(3)?, rank: r.get(4)? }),
+        )?)
+    }
+
+    /// Puts a deleted item back where it was (same rank, text and done state), under a new id.
+    pub fn restore_checklist_item(&mut self, item: &ChecklistItem) -> Result<ChecklistItem> {
+        self.conn.execute(
+            "INSERT INTO checklist_items (ticket_id, text, done, rank) VALUES (?1, ?2, ?3, ?4)",
+            params![item.ticket_id, item.text, item.done, item.rank],
+        )?;
+        Ok(ChecklistItem { id: self.conn.last_insert_rowid(), ..item.clone() })
+    }
+
     pub fn delete_checklist_item(&mut self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM checklist_items WHERE id = ?1", [id])?;
         Ok(())

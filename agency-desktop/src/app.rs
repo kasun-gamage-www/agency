@@ -880,6 +880,35 @@ impl AgencyApp {
         self.toasts.push_with(ToastKind::Success, text, undoable.then_some(("Undo", ToastAction::BoardUndo)));
     }
 
+    /// Opens another ticket or closes the panel without losing work: field edits still
+    /// being typed are saved first, and unsaved text (description, comment, checklist
+    /// item) is only dropped after asking.
+    fn switch_ticket(&mut self, action: BoardAction) {
+        let target = match action {
+            BoardAction::OpenTicket(id) => Some(id),
+            _ => None,
+        };
+        if let Some(editor) = self.board_view.as_ref().and_then(|v| v.editor.as_ref()) {
+            if Some(editor.ticket_id()) == target {
+                return;
+            }
+            if let Some(ticket) = editor.pending_save() {
+                self.handle_board_action(BoardAction::UpdateTicket(ticket));
+            }
+        }
+        let unsaved = self.board_view.as_ref().and_then(|v| v.editor.as_ref()).is_some_and(|e| e.unsaved_text());
+        if unsaved {
+            let spec = ConfirmSpec::danger(
+                "Discard unsaved text?",
+                "This ticket has text you haven't saved yet (description, comment or checklist item).\nDiscard it?",
+                "Discard",
+            );
+            self.confirm = Some((spec, Action::Board(BoardAction::OpenTicketDiscarding(target)), false));
+            return;
+        }
+        self.handle_board_action(action);
+    }
+
     /// Lists branches and recent commits in the open board's repositories on a background
     /// thread; `poll_tasks` links the ones that mention ticket keys.
     fn scan_board_refs(&mut self, manual: bool) {
@@ -1200,6 +1229,7 @@ impl AgencyApp {
             Action::Board(BoardAction::ScanGit) => self.scan_board_refs(true),
             Action::Board(BoardAction::CreateBranch { ticket, repo, name }) => self.create_ticket_branch(ticket, repo, name),
             Action::Board(BoardAction::OpenRef { repo, kind, target }) => self.open_ref(repo, kind, target),
+            Action::Board(action @ (BoardAction::OpenTicket(_) | BoardAction::CloseTicket)) => self.switch_ticket(action),
             Action::Board(action) => self.handle_board_action(action),
             Action::Graph(action) => self.handle_graph_action(action),
             other => self.handle_repo_action(other),

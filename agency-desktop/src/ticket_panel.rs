@@ -29,6 +29,12 @@ pub struct Editor {
     new_label: String,
     /// The open "Create branch" form: index into the project's repos, and the name.
     branch: Option<(usize, String)>,
+    /// The checklist item whose text is being edited, and the text so far.
+    editing_item: Option<(i64, String)>,
+    /// Set when a typed estimate isn't a number, so the field keeps the text and says why.
+    estimate_error: bool,
+    /// Set when the title was left empty and put back.
+    title_error: bool,
     markdown: CommonMarkCache,
 }
 
@@ -44,6 +50,9 @@ impl Editor {
             editing_comment: None,
             new_label: String::new(),
             branch: None,
+            editing_item: None,
+            estimate_error: false,
+            title_error: false,
             markdown: CommonMarkCache::default(),
         };
         editor.estimate = format_estimate(editor.draft.estimate);
@@ -60,6 +69,35 @@ impl Editor {
         self.draft = detail.ticket.clone();
         self.estimate = format_estimate(self.draft.estimate);
         self.detail = detail;
+    }
+
+    /// Field edits not yet saved, such as a title still being typed when another ticket is opened.
+    /// An empty title or an invalid estimate is left out, as on a normal save.
+    pub fn pending_save(&self) -> Option<Ticket> {
+        let mut t = self.draft.clone();
+        if t.title.trim().is_empty() {
+            t.title = self.detail.ticket.title.clone();
+        }
+        if let Some(estimate) = parse_estimate(&self.estimate) {
+            t.estimate = estimate;
+        }
+        (!db::describe_changes(&self.detail.ticket, &t).is_empty()).then_some(t)
+    }
+
+    /// True while there is typed text that only an explicit Save or Enter would keep:
+    /// the description, a comment, or a checklist item.
+    pub fn unsaved_text(&self) -> bool {
+        let comment_edited = self.editing_comment.as_ref().is_some_and(|(id, body)| {
+            self.detail.comments.iter().any(|c| c.id == *id && c.body.trim() != body.trim())
+        });
+        let item_edited = self.editing_item.as_ref().is_some_and(|(id, text)| {
+            self.detail.checklist.iter().any(|i| i.id == *id && i.text.trim() != text.trim())
+        });
+        self.description.as_ref().is_some_and(|d| d.trim() != self.draft.description.trim())
+            || !self.new_comment.trim().is_empty()
+            || !self.new_item.trim().is_empty()
+            || comment_edited
+            || item_edited
     }
 
     fn save(&self, acts: &mut Vec<BoardAction>) {
@@ -146,12 +184,20 @@ fn title(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
         ed.draft.title = ed.draft.title.replace(['\r', '\n'], "");
         resp.surrender_focus();
     }
+    if resp.changed() {
+        ed.title_error = false;
+    }
     if resp.lost_focus() {
         if ed.draft.title.trim().is_empty() {
             ed.draft.title = ed.detail.ticket.title.clone();
+            ed.title_error = true;
         } else {
             ed.save(acts);
         }
+    }
+    if ed.title_error || (resp.has_focus() && ed.draft.title.trim().is_empty()) {
+        let text = if ed.title_error { "A title can't be empty, so the old one was kept." } else { "A title can't be empty." };
+        ui.label(RichText::new(text).color(pal().red).small());
     }
 }
 
@@ -207,14 +253,26 @@ fn fields(ui: &mut egui::Ui, ed: &mut Editor, data: &BoardData, acts: &mut Vec<B
         ui.horizontal(|ui| {
             let resp = ui.add(egui::TextEdit::singleline(&mut ed.estimate).hint_text("–").desired_width(60.0));
             ui.weak("points");
+            if resp.changed() {
+                ed.estimate_error = false;
+            }
             if resp.lost_focus() {
-                match parse_estimate(&ed.estimate) {
-                    Some(value) => {
-                        ed.draft.estimate = value;
-                        ed.save(acts);
+                // Escape puts the saved value back; anything else is checked and saved.
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    ed.estimate = format_estimate(ed.draft.estimate);
+                    ed.estimate_error = false;
+                } else {
+                    match parse_estimate(&ed.estimate) {
+                        Some(value) => {
+                            ed.draft.estimate = value;
+                            ed.save(acts);
+                        }
+                        None => ed.estimate_error = true,
                     }
-                    None => ed.estimate = format_estimate(ed.draft.estimate),
                 }
+            }
+            if ed.estimate_error {
+                ui.label(RichText::new("Enter a number ≥ 0, or leave it empty (Esc to undo)").color(pal().red).small());
             }
         });
         ui.end_row();
@@ -239,8 +297,14 @@ fn fields(ui: &mut egui::Ui, ed: &mut Editor, data: &BoardData, acts: &mut Vec<B
                     }
                 }
                 None => {
-                    if ui.button("Set due date").clicked() {
-                        ed.draft.due_date = Some(today());
+                    // Opens the calendar on today; nothing is set until a day is picked.
+                    let mut date = Local::now().date_naive();
+                    let picker = egui_extras::DatePickerButton::new(&mut date)
+                        .id_salt("ticket_due_new")
+                        .format("Set due date…")
+                        .show_icon(false);
+                    if ui.add(picker).changed() {
+                        ed.draft.due_date = Some(date.format(DATE_FORMAT).to_string());
                         ed.save(acts);
                     }
                 }
@@ -352,12 +416,34 @@ fn checklist(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
                 .on_hover_cursor(CursorIcon::Grab)
                 .on_hover_text("Drag to reorder");
             let mut checked = item.done;
-            let text = if item.done { RichText::new(&item.text).strikethrough().weak() } else { RichText::new(&item.text) };
-            if ui.checkbox(&mut checked, text).changed() {
+            if ui.checkbox(&mut checked, "").changed() {
                 acts.push(BoardAction::UpdateChecklistItem(ChecklistItem { done: checked, ..item.clone() }));
             }
+            match ed.editing_item.as_mut().filter(|(id, _)| *id == item.id) {
+                Some((_, text)) => {
+                    let edit = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width() - 30.0));
+                    if !edit.has_focus() && !edit.lost_focus() {
+                        edit.request_focus();
+                    }
+                    if edit.lost_focus() {
+                        let cancelled = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                        let text = text.trim().to_string();
+                        if !cancelled && !text.is_empty() && text != item.text {
+                            acts.push(BoardAction::UpdateChecklistItem(ChecklistItem { text, ..item.clone() }));
+                        }
+                        ed.editing_item = None;
+                    }
+                }
+                None => {
+                    let text = if item.done { RichText::new(&item.text).strikethrough().weak() } else { RichText::new(&item.text) };
+                    let label = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                    if label.on_hover_cursor(CursorIcon::Text).on_hover_text("Click to edit").clicked() {
+                        ed.editing_item = Some((item.id, item.text.clone()));
+                    }
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("×").on_hover_text("Remove item").clicked() {
+                if ui.small_button("×").on_hover_text("Remove item (Undo brings it back)").clicked() {
                     acts.push(BoardAction::DeleteChecklistItem(item.id));
                 }
             });
@@ -589,5 +675,34 @@ mod tests {
         assert_eq!(parse_estimate("-1"), None);
         assert_eq!(parse_estimate("abc"), None);
         assert_eq!(format_estimate(Some(2.0)), "2");
+    }
+
+    #[test]
+    fn editor_knows_what_is_unsaved() {
+        let mut db = crate::db::Db::open_in_memory().unwrap();
+        let board = db.ensure_board("p", "Demo").unwrap();
+        let col = db.load_board(board.id).unwrap().columns[0].id;
+        let t = db.create_ticket(col, "Title").unwrap();
+        let mut ed = Editor::new(db.ticket_detail(t.id).unwrap());
+        assert!(ed.pending_save().is_none() && !ed.unsaved_text());
+
+        // Typed into fields that save on focus loss: saved on switch, not asked about.
+        ed.draft.title = "New title".into();
+        ed.estimate = "3".into();
+        let saved = ed.pending_save().unwrap();
+        assert_eq!((saved.title.as_str(), saved.estimate), ("New title", Some(3.0)));
+        // An empty title or a bad estimate is not saved.
+        ed.draft.title = "  ".into();
+        ed.estimate = "lots".into();
+        assert!(ed.pending_save().is_none());
+
+        // Text that needs an explicit save is reported.
+        ed.new_comment = "half a thought".into();
+        assert!(ed.unsaved_text());
+        ed.new_comment.clear();
+        ed.description = Some(String::new());
+        assert!(!ed.unsaved_text(), "opening an empty description editor is not a change");
+        ed.description = Some("details".into());
+        assert!(ed.unsaved_text());
     }
 }

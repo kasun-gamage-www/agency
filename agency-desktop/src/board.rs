@@ -71,17 +71,22 @@ pub enum BoardAction {
     Batch(Vec<BoardAction>),
     Undo,
     Reload,
+    /// Opens a ticket (or closes the panel) even though the open one has unsaved text;
+    /// the app sends it after the user agrees to discard.
+    OpenTicketDiscarding(Option<i64>),
     /// Ask the user before applying `then`.
     Confirm { spec: ConfirmSpec, then: Box<BoardAction> },
 }
 
-/// How to reverse one change to a ticket. Checklist and comment edits are not undoable.
+/// How to reverse one change to a ticket. Comment edits and checklist edits other than a
+/// removal are not undoable.
 enum Undo {
     Created { ticket: i64, key: String },
     Moved { ticket: i64, key: String, column: i64, before: Option<i64> },
     Updated { previous: Ticket },
     Labels { ticket: i64, key: String, labels: Vec<i64> },
     Deleted(Box<TicketDetail>),
+    ChecklistRemoved { key: String, item: ChecklistItem },
     /// Reverted last-first.
     Batch(Vec<Undo>),
 }
@@ -95,6 +100,7 @@ impl Undo {
             Undo::Updated { previous } => format!("editing {}", previous.key),
             Undo::Labels { key, .. } => format!("label change on {key}"),
             Undo::Deleted(d) => format!("deleting {}", d.ticket.key),
+            Undo::ChecklistRemoved { key, item } => format!("removing \"{}\" from {key}", item.text),
         }
     }
 }
@@ -322,7 +328,13 @@ impl BoardView {
                 db.add_checklist_item(ticket, &text)?;
             }
             BoardAction::UpdateChecklistItem(item) => db.update_checklist_item(&item)?,
-            BoardAction::DeleteChecklistItem(id) => db.delete_checklist_item(id)?,
+            BoardAction::DeleteChecklistItem(id) => {
+                let item = db.checklist_item(id)?;
+                let key = self.ticket(item.ticket_id).map(|t| t.key.clone()).unwrap_or_default();
+                db.delete_checklist_item(id)?;
+                self.feedback.push((format!("Removed \"{}\"", item.text), true));
+                self.push_undo(Undo::ChecklistRemoved { key, item });
+            }
             BoardAction::MoveChecklistItem { id, index } => db.move_checklist_item(id, index)?,
             BoardAction::RemoveLink(id) => db.remove_link(id)?,
             BoardAction::AddComment { ticket, body } => {
@@ -331,7 +343,8 @@ impl BoardView {
             BoardAction::UpdateComment { id, body } => db.update_comment(id, &body)?,
             BoardAction::DeleteComment(id) => db.delete_comment(id)?,
             BoardAction::OpenTicket(id) => self.editor = Some(Editor::new(db.ticket_detail(id)?)),
-            BoardAction::CloseTicket => self.editor = None,
+            BoardAction::CloseTicket | BoardAction::OpenTicketDiscarding(None) => self.editor = None,
+            BoardAction::OpenTicketDiscarding(Some(id)) => self.editor = Some(Editor::new(db.ticket_detail(id)?)),
             BoardAction::Undo => {
                 if let Some(undo) = self.undo.pop() {
                     self.revert(db, undo)?;
@@ -358,6 +371,7 @@ impl BoardView {
             Undo::Updated { previous } => db.update_ticket(&previous),
             Undo::Labels { ticket, labels, .. } => db.set_ticket_labels(ticket, &labels),
             Undo::Deleted(snapshot) => db.restore_ticket(&snapshot),
+            Undo::ChecklistRemoved { item, .. } => db.restore_checklist_item(&item).map(|_| ()),
         }
     }
 
@@ -1278,6 +1292,19 @@ mod tests {
         let link = db.ticket_detail(t).unwrap().links[0].id;
         view.apply(&mut db, BoardAction::RemoveLink(link)).unwrap();
         assert!(db.ticket_detail(t).unwrap().links.is_empty());
+
+        // Removing an item can be undone, bringing back its text, state and place.
+        let mut a = db.ticket_detail(t).unwrap().checklist[1].clone();
+        a.done = true;
+        view.apply(&mut db, BoardAction::UpdateChecklistItem(a.clone())).unwrap();
+        view.feedback.clear();
+        view.apply(&mut db, BoardAction::DeleteChecklistItem(a.id)).unwrap();
+        assert_eq!(items(&db), ["c", "b"]);
+        assert_eq!(view.feedback, [("Removed \"a\"".to_string(), true)]);
+        assert_eq!(view.undo_label().as_deref(), Some("removing \"a\" from DEM-1"));
+        view.apply(&mut db, BoardAction::Undo).unwrap();
+        assert_eq!(items(&db), ["c", "a", "b"]);
+        assert!(db.ticket_detail(t).unwrap().checklist[1].done);
     }
 
     #[test]
