@@ -2,7 +2,7 @@
 //! it emits `Action`s, which are applied after the frame is laid out.
 
 use crate::board::{self, BoardAction, BoardView, GitRef, ViewPrefs};
-use crate::db::{Db, LinkKind};
+use crate::db::{BoardData, Db, LinkKind};
 use crate::git::{self, repo_name, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
@@ -154,6 +154,8 @@ enum TaskMsg {
     BoardRefs { project_id: String, refs: Vec<GitRef>, manual: bool },
     /// A worktree batch finished; `created` holds the new working trees that succeeded.
     WorktreesDone { project_name: String, branch: String, add_project: bool, attempted: usize, created: Vec<PathBuf> },
+    /// A board read on a worker thread; gen drops answers to older requests.
+    BoardLoaded { project_id: String, gen: u64, result: Result<Box<BoardData>, String> },
     /// The worktrees of a project's repositories, for its Graph.
     Graph { project_id: String, data: Vec<RepoTrees> },
 }
@@ -299,6 +301,9 @@ pub struct AgencyApp {
     selection: Selection,
     repo_view: Option<RepoView>,
     board_view: Option<BoardView>,
+    /// The board being read in the background, and its request number.
+    board_loading: Option<(String, u64)>,
+    board_gen: u64,
     graph_view: Option<GraphView>,
     /// View settings per project id, saved with the window state.
     board_prefs: HashMap<String, ViewPrefs>,
@@ -338,6 +343,8 @@ impl AgencyApp {
             selection: Selection::None,
             repo_view: None,
             board_view: None,
+            board_loading: None,
+            board_gen: 0,
             graph_view: None,
             summaries: HashMap::new(),
             loading: HashSet::new(),
@@ -584,6 +591,17 @@ impl AgencyApp {
                     self.summaries.insert(path, load.status.clone());
                     view.apply(*load);
                 }
+                TaskMsg::BoardLoaded { project_id, gen, result } => {
+                    if self.board_loading.as_ref() != Some(&(project_id.clone(), gen)) {
+                        continue;
+                    }
+                    self.board_loading = None;
+                    let Some(project) = self.store.projects.iter().find(|p| p.id == project_id).cloned() else { continue };
+                    match result {
+                        Ok(data) => self.install_board(&project, *data),
+                        Err(e) => self.notify_error("Board", format!("Could not load the board:\n{e}")),
+                    }
+                }
                 TaskMsg::Graph { project_id, data } => {
                     if let Some(view) = self.graph_view.as_mut().filter(|v| v.project_id == project_id) {
                         view.set_data(&data);
@@ -665,24 +683,43 @@ impl AgencyApp {
             self.stash_board_prefs();
         }
         let (Some(db), Some(project)) = (self.db.as_mut(), self.store.projects.get(i)) else { return };
-        let result = match self.board_view.as_mut() {
-            Some(view) if reopened => view.reload(db),
-            _ => BoardView::open(db, project).map(|mut view| {
-                if let Some(prefs) = self.board_prefs.get(&project.id) {
-                    view.set_prefs(prefs);
-                }
-                self.board_view = Some(view);
-            }),
-        };
-        if let Some(view) = self.board_view.as_mut() {
+        if reopened {
+            let Some(view) = self.board_view.as_mut() else { return };
             view.repos = project.repos.clone();
+            if let Err(e) = view.reload(db) {
+                self.notify_error("Board", format!("Could not reload the board:\n{e}"));
+            }
+            return;
         }
-        match result {
+        // A big board takes a moment to read, so do it on a worker with its own connection.
+        if let Ok(Some(mut worker)) = db.sibling() {
+            self.board_gen += 1;
+            let (project, gen) = (project.clone(), self.board_gen);
+            self.board_loading = Some((project.id.clone(), gen));
+            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let result = BoardView::read(&mut worker, &project).map_err(|e| e.to_string());
+                let _ = tx.send(TaskMsg::BoardLoaded { project_id: project.id, gen, result: result.map(Box::new) });
+                ctx.request_repaint();
+            });
+            return;
+        }
+        let project = project.clone();
+        match BoardView::read(db, &project) {
+            Ok(data) => self.install_board(&project, data),
             Err(e) => self.notify_error("Board", format!("Could not load the board:\n{e}")),
-            // Pick up branches and commits made since the board was last open.
-            Ok(()) if !reopened => self.scan_board_refs(false),
-            Ok(()) => {}
         }
+    }
+
+    /// Shows a freshly read board, restoring how it was last viewed.
+    fn install_board(&mut self, project: &Project, data: BoardData) {
+        let mut view = BoardView::from_data(project, data);
+        if let Some(prefs) = self.board_prefs.get(&project.id) {
+            view.set_prefs(prefs);
+        }
+        self.board_view = Some(view);
+        // Pick up branches and commits made since the board was last open.
+        self.scan_board_refs(false);
     }
 
     /// Shows project `i`'s Graph, keeping pan and zoom when it is already the open one,
@@ -1412,11 +1449,17 @@ impl AgencyApp {
                 acts.extend(board_acts.into_iter().map(Action::Board));
             }
             None if self.db.is_none() => {
-                ui.label("Boards are unavailable because the board database could not be opened.");
+                widgets::empty_state(ui, "Boards are unavailable", "The board database could not be opened when the app started.");
+            }
+            None if self.board_loading.as_ref().is_some_and(|(id, _)| Some(id.as_str()) == current) => {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.weak("Loading the board…");
+                });
             }
             None => {
-                ui.label("The board could not be loaded.");
-                if ui.button("Try again").clicked() {
+                if widgets::empty_state_action(ui, "The board could not be loaded", "Details are in Activity.", &["Try again"]).is_some() {
                     acts.push(Action::Select(Selection::Board(i)));
                 }
             }

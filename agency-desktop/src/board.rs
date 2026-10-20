@@ -152,11 +152,22 @@ pub struct BoardView {
 
 impl BoardView {
     /// Loads the project's board, creating it with default columns on first use.
+    #[cfg(test)]
     pub fn open(db: &mut Db, project: &Project) -> db::Result<Self> {
+        Ok(Self::from_data(project, Self::read(db, project)?))
+    }
+
+    /// Reads the project's board, creating it on first use; safe to run on a worker thread
+    /// with its own connection.
+    pub fn read(db: &mut Db, project: &Project) -> db::Result<BoardData> {
         let board = db.ensure_board(&project.id, &project.name)?;
-        Ok(Self {
+        db.load_board(board.id)
+    }
+
+    pub fn from_data(project: &Project, data: BoardData) -> Self {
+        Self {
             project_id: project.id.clone(),
-            data: db.load_board(board.id)?,
+            data,
             adding: None,
             collapsed: HashSet::new(),
             editor: None,
@@ -169,7 +180,7 @@ impl BoardView {
             syncing: false,
             feedback: Vec::new(),
             show_shortcuts: false,
-        })
+        }
     }
 
     pub fn prefs(&self) -> ViewPrefs {
@@ -202,6 +213,11 @@ impl BoardView {
     /// Writes the action to the database, records how to undo it, and reloads.
     /// `Confirm` is the app's job and is ignored here.
     pub fn apply(&mut self, db: &mut Db, action: BoardAction) -> db::Result<()> {
+        // A search changes nothing stored, so it only needs the new hits, not a full reload.
+        if let BoardAction::Search(query) = action {
+            self.filter.query = query;
+            return self.run_search(db);
+        }
         let result = self.apply_one(db, action);
         if self.undo.len() > UNDO_LIMIT {
             self.undo.drain(..self.undo.len() - UNDO_LIMIT);

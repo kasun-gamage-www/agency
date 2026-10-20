@@ -19,9 +19,25 @@ pub(crate) struct Filter {
     /// Assignee names; the empty string stands for unassigned.
     assignees: HashSet<String>,
     overdue: bool,
+    /// When the typed query should run, in egui time; typing pushes it back.
+    pending: Option<f64>,
 }
 
+/// How long typing must pause before the search runs.
+const SEARCH_DELAY: f64 = 0.2;
+
 impl Filter {
+    /// True once, when a pending search is due at time `now`.
+    fn take_due(&mut self, now: f64) -> bool {
+        match self.pending {
+            Some(at) if now >= at => {
+                self.pending = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.hits.is_some()
             || !self.labels.is_empty()
@@ -70,11 +86,22 @@ pub(crate) fn search_box(ui: &mut egui::Ui, filter: &mut Filter, acts: &mut Vec<
     // egui drops focus on the frame Escape is pressed, so check `lost_focus`.
     // Consumed so the board's own Escape (close the ticket panel) doesn't fire as well.
     let escaped = resp.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let entered = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let now = ui.input(|i| i.time);
     if escaped && !filter.query.is_empty() {
         filter.query.clear();
+        filter.pending = None;
         acts.push(BoardAction::Search(String::new()));
-    } else if resp.changed() {
+    } else if entered && filter.pending.take().is_some() {
         acts.push(BoardAction::Search(filter.query.clone()));
+    } else if resp.changed() {
+        // Wait for a pause in typing instead of querying on every keystroke.
+        filter.pending = Some(now + SEARCH_DELAY);
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SEARCH_DELAY));
+    } else if filter.take_due(now) {
+        acts.push(BoardAction::Search(filter.query.clone()));
+    } else if filter.pending.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }
 }
 
@@ -182,5 +209,13 @@ mod tests {
         f.hits = Some(HashSet::from([b.id]));
         assert!(f.active());
         assert_eq!(shown(&f), ["b"]);
+    }
+
+    #[test]
+    fn a_pending_search_runs_once_when_due() {
+        let mut f = Filter { pending: Some(1.0), ..Filter::default() };
+        assert!(!f.take_due(0.9));
+        assert!(f.take_due(1.0));
+        assert!(!f.take_due(2.0));
     }
 }

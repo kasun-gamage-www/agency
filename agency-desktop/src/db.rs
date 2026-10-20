@@ -379,6 +379,17 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// A second connection to the same database file, for work on a background thread.
+    /// The schema is already migrated, and WAL plus the busy timeout let the two connections
+    /// share the file. `None` for an in-memory database, which can't be shared.
+    pub fn sibling(&self) -> Result<Option<Db>> {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else { return Ok(None) };
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(Some(Db { conn }))
+    }
+
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
@@ -1207,6 +1218,21 @@ mod tests {
         assert_eq!(v, MIGRATIONS.len() as i64);
         db.conn.pragma_update(None, "user_version", 99).unwrap();
         assert!(matches!(migrate(&mut db.conn), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn a_sibling_connection_sees_the_same_file() {
+        let file = std::env::temp_dir().join(format!("agency-desktop-test-sibling-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::init(Connection::open(&file).unwrap()).unwrap();
+        let data = board(&mut db);
+        db.create_ticket(data.columns[0].id, "Shared").unwrap();
+        let mut worker = db.sibling().unwrap().expect("a file database can be shared");
+        let board = worker.ensure_board("p1", "Agency Desktop").unwrap();
+        assert_eq!(worker.load_board(board.id).unwrap().tickets[0].title, "Shared");
+        assert!(Db::open_in_memory().unwrap().sibling().unwrap().is_none());
+        drop((db, worker));
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
