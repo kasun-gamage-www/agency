@@ -65,6 +65,10 @@ pub struct Terminal {
     seen_gen: u64,
     drag_from: Option<(u16, u16)>,
     selection: Option<Selection>,
+    /// Take keyboard focus the next time the terminal is drawn (new or selected tab).
+    pub focus_requested: bool,
+    /// Whether the terminal had keyboard focus when last drawn.
+    focused: bool,
 }
 
 impl Terminal {
@@ -134,6 +138,8 @@ impl Terminal {
             seen_gen: 0,
             drag_from: None,
             selection: None,
+            focus_requested: true,
+            focused: false,
         })
     }
 
@@ -143,6 +149,10 @@ impl Terminal {
 
     pub fn has_unseen_output(&self) -> bool {
         self.output_gen.load(Ordering::Relaxed) != self.seen_gen
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
     }
 
     pub fn mark_seen(&mut self) {
@@ -216,12 +226,9 @@ pub fn terminal_ui(ui: &mut egui::Ui, term: &mut Terminal) {
         (r, c)
     };
 
-    // Take focus on click, and when shown while nothing else wants the keyboard.
-    if resp.clicked()
-        || resp.drag_started()
-        || resp.secondary_clicked()
-        || ui.memory(|m| m.focused().is_none())
-    {
+    // Take focus on click, or when the tab was just opened or picked; never by itself,
+    // so keyboard use elsewhere in the app isn't captured.
+    if resp.clicked() || resp.drag_started() || resp.secondary_clicked() || std::mem::take(&mut term.focus_requested) {
         resp.request_focus();
     }
     if resp.drag_started() {
@@ -239,7 +246,19 @@ pub fn terminal_ui(ui: &mut egui::Ui, term: &mut Terminal) {
         term.selection = None;
     }
 
-    let focused = resp.has_focus();
+    // Tab and Escape belong to the shell (completion, vi, PSReadLine), so leaving takes
+    // Shift+Esc or Ctrl+Tab.
+    let mut focused = resp.has_focus();
+    if focused
+        && ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::SHIFT, egui::Key::Escape)
+                || i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)
+        })
+    {
+        resp.surrender_focus();
+        focused = false;
+    }
+    term.focused = focused;
     if focused {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(

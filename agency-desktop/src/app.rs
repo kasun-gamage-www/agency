@@ -1176,8 +1176,12 @@ impl AgencyApp {
                 if let Some(view) = self.repo_view.as_mut() {
                     view.tab = Tab::Terminal;
                 }
-                if self.terminals.get(&path).is_none_or(|t| t.tabs.is_empty()) {
-                    self.spawn_terminal(&path);
+                match self.terminals.get_mut(&path).filter(|t| !t.tabs.is_empty()) {
+                    Some(set) => {
+                        let active = set.active.min(set.tabs.len() - 1);
+                        set.tabs[active].focus_requested = true;
+                    }
+                    None => self.spawn_terminal(&path),
                 }
             }
             Action::NewTerminal(path) => self.spawn_terminal(&path),
@@ -1203,6 +1207,9 @@ impl AgencyApp {
             Action::SelectTerminal(path, i) => {
                 if let Some(set) = self.terminals.get_mut(&path) {
                     set.active = i.min(set.tabs.len().saturating_sub(1));
+                    if let Some(t) = set.tabs.get_mut(set.active) {
+                        t.focus_requested = true;
+                    }
                 }
             }
             Action::Confirm(spec, action) => self.confirm = Some((spec, *action, false)),
@@ -2042,6 +2049,13 @@ fn terminal_tab_ui(ui: &mut egui::Ui, path: &Path, terms: Option<&mut TermSet>, 
             if !set.tabs[active].is_alive() && ui.button("Restart").clicked() {
                 acts.push(Action::RestartTerminal(path.to_path_buf(), active));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if set.tabs[active].is_focused() {
+                    ui.weak("Shift+Esc or Ctrl+Tab to leave the terminal");
+                } else {
+                    ui.weak("Click the terminal to type");
+                }
+            });
         });
     });
     egui::CentralPanel::default().show_inside(ui, |ui| {
