@@ -4,6 +4,7 @@
 use crate::board::{kind_icon, priority_marker, rgb, today, BoardAction};
 use crate::db::{BoardData, Priority, Ticket, TicketKind};
 use eframe::egui::{self, Id, RichText};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const SEARCH_ID: &str = "board_search";
@@ -21,6 +22,45 @@ pub(crate) struct Filter {
     overdue: bool,
     /// When the typed query should run, in egui time; typing pushes it back.
     pending: Option<f64>,
+}
+
+/// The filter chips, saved with a board's view settings. The search text is not kept.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterPrefs {
+    labels: Vec<i64>,
+    priorities: Vec<String>,
+    kinds: Vec<String>,
+    assignees: Vec<String>,
+    overdue: bool,
+}
+
+/// Sorted, so saved prefs don't change with hash order.
+fn sorted<T: Ord>(items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut v: Vec<T> = items.collect();
+    v.sort();
+    v
+}
+
+impl Filter {
+    pub fn prefs(&self) -> FilterPrefs {
+        FilterPrefs {
+            labels: sorted(self.labels.iter().copied()),
+            priorities: sorted(self.priorities.iter().map(|p| p.as_str().to_string())),
+            kinds: sorted(self.kinds.iter().map(|k| k.as_str().to_string())),
+            assignees: sorted(self.assignees.iter().cloned()),
+            overdue: self.overdue,
+        }
+    }
+
+    /// Labels deleted since the prefs were saved are simply never matched.
+    pub fn set_prefs(&mut self, prefs: &FilterPrefs) {
+        self.labels = prefs.labels.iter().copied().collect();
+        self.priorities = prefs.priorities.iter().filter_map(|s| Priority::parse(s)).collect();
+        self.kinds = prefs.kinds.iter().filter_map(|s| TicketKind::parse(s)).collect();
+        self.assignees = prefs.assignees.iter().cloned().collect();
+        self.overdue = prefs.overdue;
+    }
 }
 
 /// How long typing must pause before the search runs.
@@ -209,6 +249,26 @@ mod tests {
         f.hits = Some(HashSet::from([b.id]));
         assert!(f.active());
         assert_eq!(shown(&f), ["b"]);
+    }
+
+    #[test]
+    fn chips_round_trip_through_prefs() {
+        let mut f = Filter::default();
+        f.labels.extend([3, 1]);
+        f.priorities.insert(Priority::Urgent);
+        f.kinds.insert(TicketKind::Bug);
+        f.assignees.extend(["amy".to_string(), String::new()]);
+        f.overdue = true;
+        f.query = "not kept".into();
+        let json = serde_json::to_string(&f.prefs()).unwrap();
+        let mut g = Filter::default();
+        g.set_prefs(&serde_json::from_str(&json).unwrap());
+        assert_eq!(g.prefs(), f.prefs());
+        assert!(g.query.is_empty());
+        // Unknown values from a newer or edited save are skipped.
+        g.set_prefs(&serde_json::from_str(r#"{"priorities":["urgent","bogus"]}"#).unwrap());
+        assert_eq!(g.priorities, HashSet::from([Priority::Urgent]));
+        assert!(g.labels.is_empty() && !g.overdue);
     }
 
     #[test]

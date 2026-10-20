@@ -21,6 +21,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 const SHOW_ACTIVITY_KEY: &str = "show_activity";
 const BOARD_PREFS_KEY: &str = "board_prefs";
+const SELECTION_KEY: &str = "last_selection";
 
 #[derive(Clone, PartialEq)]
 enum Selection {
@@ -28,6 +29,16 @@ enum Selection {
     Project(usize),
     Board(usize),
     Graph(usize),
+    Repo(PathBuf),
+}
+
+/// A `Selection` that survives restarts and project reordering: projects by id, not index.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum SavedSelection {
+    None,
+    Project(String),
+    Board(String),
+    Graph(String),
     Repo(PathBuf),
 }
 
@@ -333,6 +344,8 @@ pub struct AgencyApp {
     /// Board storage; `None` if the database could not be opened (the error is shown at startup).
     db: Option<Db>,
     selection: Selection,
+    /// The project page a repository was opened from, for its breadcrumb.
+    came_from: Option<SavedSelection>,
     repo_view: Option<RepoView>,
     board_view: Option<BoardView>,
     /// The board being read in the background, and its request number.
@@ -375,6 +388,7 @@ impl AgencyApp {
             store,
             db,
             selection: Selection::None,
+            came_from: None,
             repo_view: None,
             board_view: None,
             board_loading: None,
@@ -413,10 +427,55 @@ impl AgencyApp {
         for repo in app.store.repos.clone() {
             app.refresh_summary(repo);
         }
+        // Come back to where the user left off; loading runs in the background.
+        let saved: Option<SavedSelection> = cc.storage.and_then(|s| eframe::get_value(s, SELECTION_KEY));
+        if let Some(sel) = saved.and_then(|s| app.restore_selection(&s)) {
+            app.select(sel);
+        }
         app
     }
 
     // ---------------------------------------------------------------- state
+
+    fn save_selection(&self, sel: &Selection) -> SavedSelection {
+        let id = |i: &usize| self.store.projects.get(*i).map(|p| p.id.clone());
+        match sel {
+            Selection::None => SavedSelection::None,
+            Selection::Project(i) => id(i).map_or(SavedSelection::None, SavedSelection::Project),
+            Selection::Board(i) => id(i).map_or(SavedSelection::None, SavedSelection::Board),
+            Selection::Graph(i) => id(i).map_or(SavedSelection::None, SavedSelection::Graph),
+            Selection::Repo(p) => SavedSelection::Repo(p.clone()),
+        }
+    }
+
+    /// The live selection for a saved one, if its project or repository still exists.
+    fn restore_selection(&self, saved: &SavedSelection) -> Option<Selection> {
+        let index = |id: &str| self.store.projects.iter().position(|p| p.id == id);
+        match saved {
+            SavedSelection::None => None,
+            SavedSelection::Project(id) => index(id).map(Selection::Project),
+            SavedSelection::Board(id) => index(id).map(Selection::Board),
+            SavedSelection::Graph(id) => index(id).map(Selection::Graph),
+            SavedSelection::Repo(p) => self.store.repos.contains(p).then(|| Selection::Repo(p.clone())),
+        }
+    }
+
+    /// The project page to offer as "back" from a repository: the one it was opened from,
+    /// or else the first project that contains it.
+    fn breadcrumb(&self, repo: &Path) -> Option<(String, Selection)> {
+        let from = self.came_from.as_ref().and_then(|s| self.restore_selection(s));
+        let from = from.filter(|s| match s {
+            Selection::Project(i) | Selection::Board(i) | Selection::Graph(i) => {
+                self.store.projects[*i].repos.iter().any(|r| r == repo)
+            }
+            _ => false,
+        });
+        let sel = from.or_else(|| {
+            self.store.projects.iter().position(|p| p.repos.iter().any(|r| r == repo)).map(Selection::Project)
+        })?;
+        let (Selection::Project(i) | Selection::Board(i) | Selection::Graph(i)) = sel else { return None };
+        Some((self.store.projects[i].name.clone(), sel))
+    }
 
     fn save(&mut self) {
         if let Err(e) = self.store.save() {
@@ -682,6 +741,9 @@ impl AgencyApp {
     fn select(&mut self, sel: Selection) {
         match &sel {
             Selection::Repo(path) => {
+                if matches!(self.selection, Selection::Project(_) | Selection::Board(_) | Selection::Graph(_)) {
+                    self.came_from = Some(self.save_selection(&self.selection));
+                }
                 if self.repo_view.as_ref().map(|v| &v.path) != Some(path) {
                     let mut view = RepoView::new(path.clone());
                     if self.terminals.get(path).is_some_and(|t| !t.tabs.is_empty()) {
@@ -1765,6 +1827,7 @@ impl eframe::App for AgencyApp {
         eframe::set_value(storage, SHOW_ACTIVITY_KEY, &self.show_activity);
         self.stash_board_prefs();
         eframe::set_value(storage, BOARD_PREFS_KEY, &self.board_prefs);
+        eframe::set_value(storage, SELECTION_KEY, &self.save_selection(&self.selection));
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1789,10 +1852,11 @@ impl eframe::App for AgencyApp {
             Selection::Board(i) => self.project_board(ui, i, &mut acts),
             Selection::Graph(i) => self.project_graph(ui, i, &mut acts),
             Selection::Repo(_) => {
+                let crumb = self.repo_view.as_ref().and_then(|v| self.breadcrumb(&v.path));
                 if let Some(view) = self.repo_view.as_mut() {
                     let busy = self.running.get(&view.path).copied().unwrap_or(0) > 0;
                     let terms = self.terminals.get_mut(&view.path);
-                    repo_ui(ui, view, terms, busy, &mut acts);
+                    repo_ui(ui, view, terms, busy, crumb, &mut acts);
                 }
             }
         });
@@ -1810,9 +1874,26 @@ impl eframe::App for AgencyApp {
 
 // --------------------------------------------------------------- repo view
 
-fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, busy: bool, acts: &mut Vec<Action>) {
+fn repo_ui(
+    ui: &mut egui::Ui,
+    view: &mut RepoView,
+    terms: Option<&mut TermSet>,
+    busy: bool,
+    crumb: Option<(String, Selection)>,
+    acts: &mut Vec<Action>,
+) {
     let path = view.path.clone();
     egui::TopBottomPanel::top("repo_header").show_inside(ui, |ui| {
+        if let Some((project, sel)) = crumb {
+            ui.horizontal(|ui| {
+                let back = ui.link(format!("← {project}")).on_hover_text("Back to the project");
+                if back.clicked() {
+                    acts.push(Action::Select(sel));
+                }
+                ui.weak("›");
+                ui.weak(repo_name(&path));
+            });
+        }
         ui.horizontal(|ui| {
             ui.heading(repo_name(&path));
             if let Some(s) = &view.status {

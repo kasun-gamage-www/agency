@@ -6,7 +6,7 @@ use crate::columns::{self, ColumnsUi};
 use crate::db::{
     self, BoardData, ChecklistItem, Column, Db, Label, LinkKind, Priority, Ticket, TicketDetail, TicketKind,
 };
-use crate::filter::{self, Filter};
+use crate::filter::{self, Filter, FilterPrefs};
 use crate::theme::palette as pal;
 use crate::widgets::{self, ConfirmSpec};
 use crate::store::Project;
@@ -126,6 +126,7 @@ pub struct ViewPrefs {
     mode: ViewMode,
     collapsed: Vec<i64>,
     list: ListPrefs,
+    filter: FilterPrefs,
 }
 
 pub struct BoardView {
@@ -186,7 +187,7 @@ impl BoardView {
     pub fn prefs(&self) -> ViewPrefs {
         let mut collapsed: Vec<i64> = self.collapsed.iter().copied().collect();
         collapsed.sort_unstable();
-        ViewPrefs { mode: self.mode, collapsed, list: self.list.prefs() }
+        ViewPrefs { mode: self.mode, collapsed, list: self.list.prefs(), filter: self.filter.prefs() }
     }
 
     /// Ids of columns deleted since the prefs were saved are simply never matched.
@@ -194,6 +195,7 @@ impl BoardView {
         self.mode = prefs.mode;
         self.collapsed = prefs.collapsed.iter().copied().collect();
         self.list.set_prefs(&prefs.list);
+        self.filter.set_prefs(&prefs.filter);
     }
 
     /// Re-reads the board and the open ticket, closing the panel if the ticket is gone.

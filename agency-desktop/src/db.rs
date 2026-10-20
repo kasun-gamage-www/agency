@@ -182,7 +182,7 @@ macro_rules! sql_enum {
                 match self { $($name::$variant => $label),+ }
             }
 
-            fn parse(s: &str) -> Option<Self> {
+            pub(crate) fn parse(s: &str) -> Option<Self> {
                 match s { $($sql => Some($name::$variant),)+ _ => None }
             }
         }
