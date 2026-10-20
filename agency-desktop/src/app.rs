@@ -300,6 +300,11 @@ pub struct AgencyApp {
 
 impl AgencyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Arrows, dots and other symbols used across the UI are only in the bundled monospace
+        // font, so fall back to it for proportional text instead of drawing empty boxes.
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".to_owned());
+        cc.egui_ctx.set_fonts(fonts);
         let (tx, rx) = channel();
         let (store, load_error) = Store::load();
         let (db, db_error) = match Db::open() {
@@ -1602,7 +1607,7 @@ fn terminal_tab_ui(ui: &mut egui::Ui, path: &Path, terms: Option<&mut TermSet>, 
                 if ui.selectable_label(i == active, label).clicked() {
                     acts.push(Action::SelectTerminal(path.to_path_buf(), i));
                 }
-                if ui.small_button("✕").on_hover_text("Close terminal").clicked() {
+                if ui.small_button("🗙").on_hover_text("Close terminal").clicked() {
                     let action = Action::CloseTerminal(path.to_path_buf(), i);
                     acts.push(if t.is_alive() {
                         Action::Confirm(

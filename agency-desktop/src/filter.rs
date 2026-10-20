@@ -113,7 +113,7 @@ pub(crate) fn chips(ui: &mut egui::Ui, filter: &mut Filter, data: &BoardData, ac
         if ui.add(overdue).clicked() {
             filter.overdue = !filter.overdue;
         }
-        if filter.active() && ui.button("✕ Clear").on_hover_text("Clear search and filters").clicked() {
+        if filter.active() && ui.button("🗙 Clear").on_hover_text("Clear search and filters").clicked() {
             let had_query = filter.hits.is_some();
             filter.clear();
             if had_query {

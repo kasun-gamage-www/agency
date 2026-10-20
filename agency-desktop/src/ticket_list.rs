@@ -152,7 +152,7 @@ pub fn list_ui(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardActi
     });
     if !any {
         let (title, hint) = if view.filter.active() {
-            ("No matching tickets", "Change the search or filters, or clear them with ✕ Clear.")
+            ("No matching tickets", "Change the search or filters, or clear them with 🗙 Clear.")
         } else if data.tickets.is_empty() {
             ("No tickets yet", "Press N or click \"New ticket\" to add the first one.")
         } else {

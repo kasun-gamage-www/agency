@@ -606,7 +606,7 @@ fn toolbar(ui: &mut egui::Ui, view: &mut BoardView, acts: &mut Vec<BoardAction>)
         if ui.button("⚙ Settings").on_hover_text("Columns, labels, WIP limits and ticket keys").clicked() {
             view.columns_ui.open_settings();
         }
-        let sync = ui.add_enabled(!view.repos.is_empty(), egui::Button::new("⎇ Sync git"));
+        let sync = ui.add_enabled(!view.repos.is_empty(), egui::Button::new("🔀 Sync git"));
         let sync = sync.on_hover_text(format!(
             "Link tickets to branches and commits that mention their key, e.g. {}-12",
             view.data.board.key_prefix
@@ -678,7 +678,8 @@ fn column_ui(
             if dragging_column {
                 ui.set_opacity(0.4);
             }
-            frame.show(ui, |ui| {
+            // The board lays columns out in a row; the column's own contents stack vertically.
+            frame.show(ui, |ui| ui.vertical(|ui| {
                 let width = if collapsed { COLLAPSED_WIDTH } else { COLUMN_WIDTH } - 16.0;
                 ui.set_width(width);
                 ui.set_min_height(height - 18.0);
@@ -727,7 +728,7 @@ fn column_ui(
                     });
 
                 quick_add(ui, view, column.id, acts);
-            })
+            }))
         })
         .inner
         .response;

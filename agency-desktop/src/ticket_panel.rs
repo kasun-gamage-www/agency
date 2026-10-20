@@ -104,7 +104,7 @@ fn header(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
             ui.label(RichText::new("Archived").color(YELLOW));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("✕").on_hover_text("Close (Esc)").clicked() {
+            if ui.button("🗙").on_hover_text("Close (Esc)").clicked() {
                 acts.push(BoardAction::CloseTicket);
             }
             ui.menu_button("⋯", |ui| {
@@ -230,7 +230,7 @@ fn fields(ui: &mut egui::Ui, ed: &mut Editor, data: &BoardData, acts: &mut Vec<B
                     if overdue && !done {
                         ui.label(RichText::new("overdue").color(RED));
                     }
-                    if ui.small_button("✕").on_hover_text("Clear the due date").clicked() {
+                    if ui.small_button("🗙").on_hover_text("Clear the due date").clicked() {
                         ed.draft.due_date = None;
                         ed.save(acts);
                     }
@@ -344,7 +344,7 @@ fn checklist(ui: &mut egui::Ui, ed: &mut Editor, acts: &mut Vec<BoardAction>) {
     for item in items {
         let row = ui.horizontal(|ui| {
             let id = Id::new(("checklist_item", item.id));
-            ui.dnd_drag_source(id, ChecklistDrag(item.id), |ui| ui.weak("⠿"))
+            ui.dnd_drag_source(id, ChecklistDrag(item.id), |ui| ui.weak("☰"))
                 .response
                 .on_hover_cursor(CursorIcon::Grab)
                 .on_hover_text("Drag to reorder");
@@ -459,7 +459,7 @@ fn development(ui: &mut egui::Ui, ed: &mut Editor, repos: &[PathBuf], acts: &mut
     }
     ui.horizontal(|ui| {
         ui.strong("Development");
-        if ed.branch.is_none() && !repos.is_empty() && ui.small_button("⎇ Create branch…").clicked() {
+        if ed.branch.is_none() && !repos.is_empty() && ui.small_button("🔀 Create branch…").clicked() {
             ed.branch = Some((0, branch_name(&ed.detail.ticket)));
         }
     });
@@ -498,7 +498,7 @@ fn development(ui: &mut egui::Ui, ed: &mut Editor, repos: &[PathBuf], acts: &mut
     for link in &ed.detail.links {
         ui.horizontal(|ui| {
             let icon = match link.kind {
-                LinkKind::Branch => "⎇",
+                LinkKind::Branch => "🔀",
                 LinkKind::Commit => "●",
             };
             ui.weak(icon).on_hover_text(link.kind.label());

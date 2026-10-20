@@ -309,7 +309,7 @@ fn root_node(ui: &mut egui::Ui, graph: &Graph, acts: &mut Vec<GraphAction>) {
 
 fn branch_node(ui: &mut egui::Ui, n: &BranchNode, acts: &mut Vec<GraphAction>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("⑂").color(GREEN));
+        ui.label(RichText::new("🔀").color(GREEN));
         if n.detached {
             ui.strong(&n.name);
             ui.weak("detached");
