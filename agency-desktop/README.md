@@ -10,6 +10,7 @@ A native desktop app (Rust + egui) for managing several git repositories as mult
 - **History**: commit graph across all branches or the current one, with filtering by message, author, hash or ref. Click a commit to see the full `git show` with a coloured diff. Right-click to copy its hash or check it out.
 - **Changes**: staged and unstaged file lists with per-file diffs. You can stage or unstage one file or all of them, discard changes (asks first), and commit or amend.
 - **Branches**: check out local or remote branches (remote ones get a tracking branch), create a branch, merge into the current branch, and delete a branch. Stash, then apply, pop or drop stashes.
+- **Worktrees**: **New worktreeâ€¦** on a project (or **Worktreeâ€¦** under it in the sidebar) creates one branch as a `git worktree` in every repository you tick, at `<location>/<name>/<repo>`. The location defaults to a `z-work-trees` folder beside the repositories; you can change it per project, pick it with **Browseâ€¦**, or **Save as default** for every project. A relative location is resolved against each repository's parent folder, an absolute one is used as given. Optionally choose a start point (branch, tag or commit) and have the new worktrees added to the workspace as a new project named `<project> â€“ <name>`. Each repository reports to the Activity panel on its own; a repository whose branch or folder already exists fails without stopping the others.
 - **Project boards**: every project has an agile board, opened from **Board** under the project in the sidebar.
   - **Board view**: kanban columns of ticket cards. Drag cards between and within columns, and drag column headers to reorder them. Columns can be collapsed.
   - **List view**: a table you can sort and group (by status, priority, type or assignee). Edit status, priority and title inline. Ctrl+click or Ctrl+A to select rows, then move, re-prioritise, assign, label, archive or delete them together.
@@ -46,7 +47,7 @@ The git tests create a throwaway repository in the temp directory and run every 
 
 ## Data
 
-Projects and the repository list are saved to `%APPDATA%\agency-desktop\workspace.json` on Windows (`~/.config/agency-desktop/` on Linux, `~/Library/Application Support/agency-desktop/` on macOS). Saves are atomic. If the file cannot be read, a copy is kept as `workspace.json.corrupt-<timestamp>` before the app starts with an empty workspace.
+Projects and the repository list are saved to `%APPDATA%\agency-desktop\workspace.json` on Windows (`~/.config/agency-desktop/` on Linux, `~/Library/Application Support/agency-desktop/` on macOS), along with the default worktree location (`worktree_root`) and any per-project override. Saves are atomic. If the file cannot be read, a copy is kept as `workspace.json.corrupt-<timestamp>` before the app starts with an empty workspace.
 
 Project boards (columns, tickets, labels, checklists, comments, activity) are stored in a SQLite database, `agency.db`, in the same folder. Its schema is upgraded automatically on start.
 
@@ -64,3 +65,4 @@ Project boards (columns, tickets, labels, checklists, comments, activity) are st
 | `src/ticket_panel.rs` | Ticket side panel |
 | `src/columns.rs` | Column menus, board settings and label management |
 | `src/filter.rs` | Search box and filter chips |
+| `src/worktree.rs` | New-worktree dialog, branch-name validation and destination path helpers, with tests |
