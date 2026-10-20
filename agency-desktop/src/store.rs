@@ -14,11 +14,15 @@ pub struct Project {
     pub name: String,
     #[serde(default)]
     pub repos: Vec<PathBuf>,
+    /// Where this project's worktrees go, overriding `Store::worktree_root`. A relative
+    /// location is resolved against each repository's parent folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
 }
 
 impl Project {
     pub fn new(name: String) -> Self {
-        Self { id: new_id(), name, repos: Vec::new() }
+        Self { id: new_id(), name, repos: Vec::new(), worktree_root: None }
     }
 }
 
@@ -33,9 +37,22 @@ pub struct Store {
     pub repos: Vec<PathBuf>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    /// Default worktree location for every project; `None` means `worktree::DEFAULT_LOCATION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
 }
 
 impl Store {
+    /// The worktree location in effect for `project` (or for a repository outside any
+    /// project when `None`): the project's override, then the workspace default.
+    pub fn worktree_root_for(&self, project: Option<usize>) -> String {
+        project
+            .and_then(|i| self.projects.get(i))
+            .and_then(|p| p.worktree_root.clone())
+            .or_else(|| self.worktree_root.clone())
+            .unwrap_or_else(|| crate::worktree::DEFAULT_LOCATION.to_string())
+    }
+
     pub fn file() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("agency-desktop").join("workspace.json"))
     }
@@ -169,6 +186,32 @@ mod tests {
         let loaded = Store::load_from(&file).unwrap();
         assert_eq!(loaded.projects[0].id, store.projects[0].id);
         assert!(!file.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn worktree_root_round_trips_and_falls_back() {
+        let file = temp_file("workspace.json");
+        let mut store = Store::default();
+        store.projects.push(Project::new("Plain".into()));
+        store.projects.push(Project::new("Custom".into()));
+        assert_eq!(store.worktree_root_for(Some(0)), crate::worktree::DEFAULT_LOCATION);
+        assert_eq!(store.worktree_root_for(None), crate::worktree::DEFAULT_LOCATION);
+
+        store.worktree_root = Some("trees".into());
+        store.projects[1].worktree_root = Some(r"D:\wt".into());
+        store.save_to(&file).unwrap();
+        let loaded = Store::load_from(&file).unwrap();
+        assert_eq!(loaded.worktree_root_for(None), "trees");
+        assert_eq!(loaded.worktree_root_for(Some(0)), "trees");
+        assert_eq!(loaded.worktree_root_for(Some(1)), r"D:\wt");
+        assert_eq!(loaded.worktree_root_for(Some(7)), "trees", "unknown project uses the default");
+
+        // Files written before the fields existed still load, and `None` is not written out.
+        let json = fs::read_to_string(&file).unwrap();
+        assert!(!json.contains(r#""worktree_root": null"#));
+        fs::write(&file, r#"{"repos":[],"projects":[{"id":"a","name":"A","repos":[]}]}"#).unwrap();
+        let legacy = Store::load_from(&file).unwrap();
+        assert!(legacy.worktree_root.is_none() && legacy.projects[0].worktree_root.is_none());
     }
 
     #[test]

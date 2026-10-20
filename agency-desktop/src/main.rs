@@ -10,6 +10,8 @@ mod store;
 mod terminal;
 mod ticket_list;
 mod ticket_panel;
+mod worktree;
+mod worktree_graph;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

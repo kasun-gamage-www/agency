@@ -6,6 +6,8 @@ use crate::db::{Db, LinkKind};
 use crate::git::{self, Branch, FileStatus, LogLine, RepoStatus, Stash};
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
+use crate::worktree::{self, WorktreeAction, WorktreeDialog, WorktreeRequest};
+use crate::worktree_graph::{self, GraphAction, GraphView, RepoTrees};
 use eframe::egui::{
     self, text::LayoutJob, Color32, FontId, RichText, Sense, TextFormat, TextStyle, TextWrapMode,
 };
@@ -35,7 +37,13 @@ enum Selection {
     None,
     Project(usize),
     Board(usize),
+    Graph(usize),
     Repo(PathBuf),
+}
+
+/// The modes of a project page, in switcher order.
+fn project_modes(i: usize) -> [(Selection, &'static str); 3] {
+    [(Selection::Project(i), "Overview"), (Selection::Board(i), "Board"), (Selection::Graph(i), "Graph")]
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,8 +95,13 @@ enum Action {
     RestartTerminal(PathBuf, usize),
     SelectTerminal(PathBuf, usize),
     Confirm(String, String, Box<Action>),
+    /// Open the New-worktree dialog for a project's repositories, or for one repository.
+    OpenWorktree { project: Option<usize>, repo: Option<PathBuf> },
+    Worktree(WorktreeAction),
     // Current project board
     Board(BoardAction),
+    // Current project graph
+    Graph(GraphAction),
     // Current repository
     ReloadRepo,
     LoadLog,
@@ -113,6 +126,10 @@ enum TaskMsg {
     Summary { repo: PathBuf, result: Result<RepoStatus, String> },
     /// Branches and commits found in a project's repositories, for linking to tickets.
     BoardRefs { project_id: String, refs: Vec<GitRef> },
+    /// A worktree batch finished; `created` holds the new working trees that succeeded.
+    WorktreesDone { project_name: String, add_project: bool, created: Vec<PathBuf> },
+    /// The worktrees of a project's repositories, for its Graph.
+    Graph { project_id: String, data: Vec<RepoTrees> },
 }
 
 struct LogEntry {
@@ -261,6 +278,7 @@ pub struct AgencyApp {
     selection: Selection,
     repo_view: Option<RepoView>,
     board_view: Option<BoardView>,
+    graph_view: Option<GraphView>,
     /// View settings per project id, saved with the window state.
     board_prefs: HashMap<String, ViewPrefs>,
     summaries: HashMap<PathBuf, Result<RepoStatus, String>>,
@@ -275,6 +293,7 @@ pub struct AgencyApp {
     new_project: Option<String>,
     rename_project: Option<(usize, String)>,
     manage_project: Option<usize>,
+    worktree_dialog: Option<WorktreeDialog>,
     confirm: Option<(String, String, Action)>,
     error: Option<String>,
 }
@@ -293,6 +312,7 @@ impl AgencyApp {
             selection: Selection::None,
             repo_view: None,
             board_view: None,
+            graph_view: None,
             summaries: HashMap::new(),
             loading: HashSet::new(),
             running: HashMap::new(),
@@ -309,6 +329,7 @@ impl AgencyApp {
             new_project: None,
             rename_project: None,
             manage_project: None,
+            worktree_dialog: None,
             confirm: None,
             error: None,
         };
@@ -418,6 +439,22 @@ impl AgencyApp {
                     self.record(&repo, &label, result);
                     self.after_change(&repo);
                 }
+                TaskMsg::Graph { project_id, data } => {
+                    if let Some(view) = self.graph_view.as_mut().filter(|v| v.project_id == project_id) {
+                        view.set_data(&data);
+                    }
+                }
+                TaskMsg::WorktreesDone { project_name, add_project, created } => {
+                    if let Selection::Graph(i) = self.selection {
+                        self.open_graph(i);
+                    }
+                    if add_project && !created.is_empty() {
+                        self.store.projects.push(Project::new(project_name));
+                        let i = self.store.projects.len() - 1;
+                        self.add_repos(created, Some(i));
+                        self.select(Selection::Project(i));
+                    }
+                }
             }
         }
     }
@@ -448,6 +485,7 @@ impl AgencyApp {
                 }
             }
             Selection::Board(i) => self.open_board(*i),
+            Selection::Graph(i) => self.open_graph(*i),
             Selection::None => {}
         }
         self.selection = sel;
@@ -481,6 +519,36 @@ impl AgencyApp {
             // Pick up branches and commits made since the board was last open.
             Ok(()) if !reopened => self.scan_board_refs(),
             Ok(()) => {}
+        }
+    }
+
+    /// Shows project `i`'s Graph, keeping pan and zoom when it is already the open one,
+    /// and lists its worktrees again on a background thread.
+    fn open_graph(&mut self, i: usize) {
+        let Some(project) = self.store.projects.get(i) else { return };
+        if self.graph_view.as_ref().is_none_or(|v| v.project_id != project.id) {
+            self.graph_view = Some(GraphView::new(project.id.clone()));
+        }
+        if let Some(view) = self.graph_view.as_mut() {
+            view.loading = true;
+        }
+        let (project_id, repos) = (project.id.clone(), project.repos.clone());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let data = worktree_graph::load(&repos);
+            let _ = tx.send(TaskMsg::Graph { project_id, data });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_graph_action(&mut self, action: GraphAction) {
+        let Selection::Graph(i) = self.selection else { return };
+        match action {
+            GraphAction::Refresh => self.open_graph(i),
+            GraphAction::NewWorktree => self.open_worktree_dialog(Some(i), None),
+            GraphAction::OpenRepo(path) => self.select(Selection::Repo(path)),
+            GraphAction::OpenFolder(path) => open_folder(&path),
+            GraphAction::OpenTerminal(path) => self.handle(Action::OpenTerminal(path)),
         }
     }
 
@@ -576,6 +644,95 @@ impl AgencyApp {
         }
     }
 
+    // ------------------------------------------------------------ worktrees
+
+    fn open_worktree_dialog(&mut self, project: Option<usize>, repo: Option<PathBuf>) {
+        let (base_name, repos) = match (project, repo) {
+            (Some(i), _) => match self.store.projects.get(i) {
+                Some(p) => (p.name.clone(), p.repos.clone()),
+                None => return,
+            },
+            (None, Some(r)) => (repo_name(&r), vec![r]),
+            (None, None) => return,
+        };
+        if repos.is_empty() {
+            self.report_error("Add a repository to the project before creating a worktree.".to_string());
+            return;
+        }
+        let location = self.store.worktree_root_for(project);
+        self.worktree_dialog = Some(WorktreeDialog::new(project, base_name, repos, location));
+    }
+
+    fn handle_worktree_action(&mut self, action: WorktreeAction) {
+        match action {
+            WorktreeAction::Create(req) => {
+                self.worktree_dialog = None;
+                if let Some(i) = req.project {
+                    // Keep the location for this project when it differs from the workspace default.
+                    let default = self.store.worktree_root_for(None);
+                    if let Some(p) = self.store.projects.get_mut(i) {
+                        p.worktree_root = (req.location != default).then(|| req.location.clone());
+                        self.save();
+                    }
+                }
+                self.spawn_worktrees(req);
+            }
+            WorktreeAction::Browse => {
+                if let Some(dir) =
+                    rfd::FileDialog::new().set_title("Choose where worktrees are created").pick_folder()
+                {
+                    if let Some(dlg) = self.worktree_dialog.as_mut() {
+                        dlg.location = dir.display().to_string();
+                    }
+                }
+            }
+            WorktreeAction::SaveDefault(location) => {
+                self.store.worktree_root = (location != worktree::DEFAULT_LOCATION).then_some(location);
+                self.save();
+            }
+            WorktreeAction::Close => self.worktree_dialog = None,
+        }
+    }
+
+    /// Creates the worktrees one repository at a time on a background thread. Each
+    /// repository reports as its own `Op`, so one failure never stops the others;
+    /// `WorktreesDone` then groups the successes into a project.
+    fn spawn_worktrees(&mut self, req: WorktreeRequest) {
+        for repo in &req.repos {
+            *self.running.entry(repo.clone()).or_default() += 1;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let label = format!("New worktree {}", req.branch);
+            let mut created = Vec::new();
+            for repo in &req.repos {
+                let dest = req.destination(repo);
+                let result = (|| {
+                    if req.fetch_first {
+                        git::fetch(repo).map_err(|e| format!("fetch failed, so no worktree was created:\n{e}"))?;
+                    }
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+                    }
+                    git::worktree_add(repo, &dest, &req.branch, req.start_point.as_deref())
+                })();
+                let result = result.map(|out| format!("{}\n{out}", dest.display()));
+                if result.is_ok() {
+                    created.push(dest);
+                }
+                let _ = tx.send(TaskMsg::Op { repo: repo.clone(), label: label.clone(), result });
+                ctx.request_repaint();
+            }
+            let _ = tx.send(TaskMsg::WorktreesDone {
+                project_name: req.project_name,
+                add_project: req.add_project,
+                created,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     // -------------------------------------------------------------- actions
 
     fn handle(&mut self, action: Action) {
@@ -642,11 +799,15 @@ impl AgencyApp {
                     if self.board_view.as_ref().is_some_and(|v| v.project_id == project.id) {
                         self.board_view = None;
                     }
+                    if self.graph_view.as_ref().is_some_and(|v| v.project_id == project.id) {
+                        self.graph_view = None;
+                    }
                     self.board_prefs.remove(&project.id);
                     self.selection = match self.selection.clone() {
-                        Selection::Project(j) | Selection::Board(j) if j == i => Selection::None,
+                        Selection::Project(j) | Selection::Board(j) | Selection::Graph(j) if j == i => Selection::None,
                         Selection::Project(j) if j > i => Selection::Project(j - 1),
                         Selection::Board(j) if j > i => Selection::Board(j - 1),
+                        Selection::Graph(j) if j > i => Selection::Graph(j - 1),
                         other => other,
                     };
                     self.manage_project = None;
@@ -701,6 +862,8 @@ impl AgencyApp {
                 }
             }
             Action::Confirm(title, msg, action) => self.confirm = Some((title, msg, *action)),
+            Action::OpenWorktree { project, repo } => self.open_worktree_dialog(project, repo),
+            Action::Worktree(action) => self.handle_worktree_action(action),
             Action::Board(BoardAction::Confirm { title, message, then }) => {
                 self.confirm = Some((title, message, Action::Board(*then)));
             }
@@ -708,6 +871,7 @@ impl AgencyApp {
             Action::Board(BoardAction::CreateBranch { ticket, repo, name }) => self.create_ticket_branch(ticket, repo, name),
             Action::Board(BoardAction::OpenRef { repo, kind, target }) => self.open_ref(repo, kind, target),
             Action::Board(action) => self.handle_board_action(action),
+            Action::Graph(action) => self.handle_graph_action(action),
             other => self.handle_repo_action(other),
         }
     }
@@ -866,6 +1030,10 @@ impl AgencyApp {
                     acts.push(Action::OpenFolder(repo.to_path_buf()));
                     ui.close_menu();
                 }
+                if ui.button("New worktree…").clicked() {
+                    acts.push(Action::OpenWorktree { project: None, repo: Some(repo.to_path_buf()) });
+                    ui.close_menu();
+                }
                 if let Some(p) = project {
                     if ui.button("Remove from project").clicked() {
                         acts.push(Action::SetRepoInProject(p, repo.to_path_buf(), false));
@@ -961,7 +1129,7 @@ impl AgencyApp {
                 .id_salt(("project", i))
                 .default_open(true)
                 .show(ui, |ui| {
-                    for (sel, label) in [(Selection::Project(i), "Overview"), (Selection::Board(i), "Board")] {
+                    for (sel, label) in project_modes(i) {
                         if ui.selectable_label(self.selection == sel, label).clicked() {
                             acts.push(Action::Select(sel));
                         }
@@ -972,6 +1140,10 @@ impl AgencyApp {
                     ui.horizontal(|ui| {
                         if ui.small_button("Repos…").on_hover_text("Choose repositories").clicked() {
                             acts.push(Action::OpenManage(i));
+                        }
+                        let hint = "Create one branch as a git worktree in the project's repositories";
+                        if ui.small_button("Worktree…").on_hover_text(hint).clicked() {
+                            acts.push(Action::OpenWorktree { project: Some(i), repo: None });
                         }
                         if ui.small_button("Rename").clicked() {
                             acts.push(Action::OpenRename(i));
@@ -1009,14 +1181,14 @@ impl AgencyApp {
         });
     }
 
-    /// Project name with the Overview | Board switcher shared by both project pages.
+    /// Project name with the Overview | Board | Graph switcher shared by the project pages.
     fn project_header(&self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
         let Some(project) = self.store.projects.get(i) else { return };
         ui.horizontal(|ui| {
             ui.heading(&project.name);
             ui.weak(format!("{} repositories", project.repos.len()));
             ui.separator();
-            for (sel, label) in [(Selection::Project(i), "Overview"), (Selection::Board(i), "Board")] {
+            for (sel, label) in project_modes(i) {
                 if ui.selectable_label(self.selection == sel, label).clicked() && self.selection != sel {
                     acts.push(Action::Select(sel));
                 }
@@ -1046,6 +1218,22 @@ impl AgencyApp {
         }
     }
 
+    fn project_graph(&mut self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
+        self.project_header(ui, i, acts);
+        ui.separator();
+        let current = self.store.projects.get(i).map(|p| p.id.as_str());
+        match self.graph_view.as_mut().filter(|v| Some(v.project_id.as_str()) == current) {
+            Some(view) => {
+                let mut graph_acts = Vec::new();
+                worktree_graph::graph_ui(ui, view, &mut graph_acts);
+                acts.extend(graph_acts.into_iter().map(Action::Graph));
+            }
+            None => {
+                ui.spinner();
+            }
+        }
+    }
+
     fn project_overview(&self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
         let Some(project) = self.store.projects.get(i) else { return };
         self.project_header(ui, i, acts);
@@ -1064,6 +1252,15 @@ impl AgencyApp {
             }
             if ui.button("Choose repositories…").clicked() {
                 acts.push(Action::OpenManage(i));
+            }
+            ui.separator();
+            let hint = "Create one branch as a git worktree in the repositories you choose";
+            if ui
+                .add_enabled(!project.repos.is_empty(), egui::Button::new("New worktree…"))
+                .on_hover_text(hint)
+                .clicked()
+            {
+                acts.push(Action::OpenWorktree { project: Some(i), repo: None });
             }
         });
         ui.separator();
@@ -1225,6 +1422,12 @@ impl AgencyApp {
             }
         }
 
+        if let Some(dlg) = self.worktree_dialog.as_mut() {
+            let mut wt_acts = Vec::new();
+            worktree::dialog_ui(ctx, dlg, &mut wt_acts);
+            acts.extend(wt_acts.into_iter().map(Action::Worktree));
+        }
+
         if let Some((title, msg, action)) = &self.confirm {
             let (mut yes, mut no) = (false, false);
             modal(title).show(ctx, |ui| {
@@ -1285,6 +1488,7 @@ impl eframe::App for AgencyApp {
             Selection::None => self.welcome(ui, &mut acts),
             Selection::Project(i) => self.project_overview(ui, i, &mut acts),
             Selection::Board(i) => self.project_board(ui, i, &mut acts),
+            Selection::Graph(i) => self.project_graph(ui, i, &mut acts),
             Selection::Repo(_) => {
                 if let Some(view) = self.repo_view.as_mut() {
                     let busy = self.running.get(&view.path).copied().unwrap_or(0) > 0;
@@ -1338,6 +1542,13 @@ fn repo_ui(ui: &mut egui::Ui, view: &mut RepoView, terms: Option<&mut TermSet>, 
             }
             if ui.button("Open folder").clicked() {
                 acts.push(Action::OpenFolder(path.clone()));
+            }
+            if ui
+                .button("New worktree…")
+                .on_hover_text("Create a branch as a git worktree beside this repository")
+                .clicked()
+            {
+                acts.push(Action::OpenWorktree { project: None, repo: Some(path.clone()) });
             }
             ui.separator();
             let changes = view.status.as_ref().map_or(0, |s| s.files.len());

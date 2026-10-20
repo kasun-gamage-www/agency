@@ -3,6 +3,7 @@
 //! Shelling out (rather than linking libgit2) means the app uses the user's own
 //! git configuration, credential helpers and SSH setup for fetch/pull/push.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,7 +28,7 @@ pub struct LogLine {
     pub commit: Option<CommitInfo>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FileStatus {
     pub path: String,
     pub orig_path: Option<String>,
@@ -421,6 +422,84 @@ pub fn merge(repo: &Path, branch: &str) -> Result<String, String> {
     run_op(repo, &["merge", "--no-edit", branch])
 }
 
+/// Creates `branch` from `start_point` (or HEAD) and checks it out in a new working tree
+/// at `dest`. Fails if the branch exists or `dest` is a non-empty folder. `--no-track`
+/// keeps a branch cut from `origin/main` from adopting it as upstream, which would make
+/// a plain `git push` refuse; without an upstream `push` publishes it as `origin/<branch>`.
+pub fn worktree_add(repo: &Path, dest: &Path, branch: &str, start_point: Option<&str>) -> Result<String, String> {
+    let mut args = vec![
+        OsStr::new("worktree"),
+        OsStr::new("add"),
+        OsStr::new("--no-track"),
+        OsStr::new("-b"),
+        OsStr::new(branch),
+        dest.as_os_str(),
+    ];
+    if let Some(start) = start_point {
+        args.push(OsStr::new(start));
+    }
+    run_op(repo, &args)
+}
+
+/// One working tree of a repository, as `git worktree list` reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// Commit checked out; empty in a repository with no commits yet.
+    pub head: String,
+    /// Branch checked out, without `refs/heads/`; `None` when detached.
+    pub branch: Option<String>,
+    /// The repository's own working tree (always listed first).
+    pub is_main: bool,
+    pub locked: bool,
+    /// Its folder is gone; `git worktree prune` would remove it.
+    pub prunable: bool,
+}
+
+/// Every working tree of `repo`, the main one first.
+pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
+    run(repo, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out))
+}
+
+fn parse_worktrees(out: &str) -> Vec<Worktree> {
+    let mut trees: Vec<Worktree> = Vec::new();
+    for line in out.lines() {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        if key == "worktree" {
+            #[cfg(windows)]
+            let value = value.replace('/', "\\");
+            trees.push(Worktree {
+                path: PathBuf::from(value),
+                head: String::new(),
+                branch: None,
+                is_main: trees.is_empty(),
+                locked: false,
+                prunable: false,
+            });
+            continue;
+        }
+        let Some(t) = trees.last_mut() else { continue };
+        match key {
+            "HEAD" => t.head = value.to_string(),
+            "branch" => t.branch = Some(value.strip_prefix("refs/heads/").unwrap_or(value).to_string()),
+            "locked" => t.locked = true,
+            "prunable" => t.prunable = true,
+            _ => {}
+        }
+    }
+    trees
+}
+
+/// Commits on `branch` that `base` lacks, and commits on `base` that `branch` lacks.
+pub fn ahead_behind(repo: &Path, base: &str, branch: &str) -> Result<(u32, u32), String> {
+    let range = format!("{base}...{branch}");
+    let out = run(repo, &["rev-list", "--left-right", "--count", &range])?;
+    let mut counts = out.split_whitespace().map(|n| n.parse::<u32>().unwrap_or(0));
+    let behind = counts.next().unwrap_or(0);
+    let ahead = counts.next().unwrap_or(0);
+    Ok((ahead, behind))
+}
+
 pub fn fetch(repo: &Path) -> Result<String, String> {
     run_op(repo, &["fetch", "--all", "--prune"])
 }
@@ -564,9 +643,58 @@ mod tests {
         assert!(br.iter().any(|b| b.name == "feature/x" && !b.is_head));
         delete_branch(&repo, "feature/x", false).unwrap();
 
+        // Worktrees: a new branch per working tree, from HEAD or a named start point.
+        let trees = std::env::temp_dir().join(format!("agency-desktop-test-e2e-trees-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&trees);
+        let one = trees.join("one").join("e2e");
+        fs::create_dir_all(one.parent().unwrap()).unwrap();
+        worktree_add(&repo, &one, "wt/one", None).unwrap();
+        assert!(one.join("a.txt").exists(), "worktree is checked out");
+        assert!(branches(&repo).unwrap().iter().any(|b| b.name == "wt/one" && !b.is_remote));
+        assert!(
+            worktree_add(&repo, &trees.join("dup").join("e2e"), "wt/one", None).is_err(),
+            "an existing branch is refused"
+        );
+        let two = trees.join("two").join("e2e");
+        fs::create_dir_all(two.parent().unwrap()).unwrap();
+        worktree_add(&repo, &two, "wt/two", Some("main")).unwrap();
+        let st = status(&two).unwrap();
+        assert_eq!(st.branch, "wt/two");
+        assert!(st.upstream.is_none(), "a new worktree branch tracks nothing");
+        assert_eq!(repo_root(&two).unwrap().file_name(), two.file_name());
+        fs::write(two.join("a.txt"), "on two\n").unwrap();
+        stage(&two, &["a.txt".into()]).unwrap();
+        commit(&two, "work on two", false).unwrap();
+        assert_eq!(ahead_behind(&repo, "main", "wt/two").unwrap(), (1, 0));
+        assert_eq!(ahead_behind(&repo, "wt/two", "main").unwrap(), (0, 1));
+        let listed = worktrees(&repo).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed[0].is_main && listed[0].branch.as_deref() == Some("main"));
+        assert_eq!(listed[0].path.file_name(), repo.file_name());
+        assert!(listed.iter().any(|t| !t.is_main && t.branch.as_deref() == Some("wt/one")));
+        assert!(listed.iter().any(|t| t.branch.as_deref() == Some("wt/two") && t.path.ends_with(two.strip_prefix(&trees).unwrap())));
+        let _ = fs::remove_dir_all(&trees);
+
         assert_eq!(repo_root(&repo).unwrap().file_name(), repo.file_name());
         assert_eq!(find_repos(repo.parent().unwrap(), 1).iter().filter(|p| **p == repo).count(), 1);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_list_is_parsed() {
+        let out = "worktree D:/ws/shop\nHEAD 1111\nbranch refs/heads/main\n\n\
+                   worktree D:/ws/z-work-trees/login/shop\nHEAD 2222\nbranch refs/heads/feature/login\nlocked\n\n\
+                   worktree D:/ws/z-work-trees/old/shop\nHEAD 3333\ndetached\nprunable gitdir file points to non-existent location\n";
+        let trees = parse_worktrees(out);
+        assert_eq!(trees.len(), 3);
+        assert!(trees[0].is_main && !trees[1].is_main && !trees[2].is_main);
+        assert_eq!(trees[0].branch.as_deref(), Some("main"));
+        assert_eq!(trees[1].branch.as_deref(), Some("feature/login"));
+        assert!(trees[1].locked && !trees[1].prunable);
+        assert_eq!((trees[2].branch.as_deref(), trees[2].head.as_str()), (None, "3333"));
+        assert!(trees[2].prunable && !trees[2].locked);
+        assert!(trees[1].path.ends_with(Path::new("login").join("shop")));
+        assert!(parse_worktrees("").is_empty());
     }
 
     fn stashes_is_empty(repo: &Path) -> bool {
