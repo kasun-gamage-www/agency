@@ -3,10 +3,12 @@
 //! (as the New-worktree dialog does) is one node listing every repository that has it.
 //!
 //! `load` gathers the data on a background thread; drawing only emits `GraphAction`s.
+//! Worktrees whose folders are gone pile up over time, so they are hidden until asked for.
 
-use crate::git::{self, RepoStatus, Worktree};
+use crate::git::{self, OpKind, RepoStatus, Worktree};
 use crate::theme::palette as pal;
 use crate::worktree::repo_name;
+use crate::worktree_ops::{TreeOp, ALL_OPS};
 use eframe::egui::{self, epaint::CubicBezierShape, pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ const COL_GAP: f32 = 140.0;
 const ROW_GAP: f32 = 24.0;
 const HEADER_H: f32 = 30.0;
 const MEMBER_H: f32 = 22.0;
+/// The row of buttons under a branch node's repositories.
+const ACTIONS_H: f32 = 30.0;
 const MARGIN: f32 = 24.0;
 
 /// What `load` found in one repository.
@@ -27,25 +31,34 @@ pub struct RepoTrees {
     pub error: Option<String>,
     pub main: Option<Worktree>,
     pub main_status: Option<RepoStatus>,
+    /// What the worktrees are compared with: the working branch, or else whatever the
+    /// main checkout is on.
+    pub base: String,
     pub trees: Vec<TreeInfo>,
 }
 
-/// A linked (non-main) working tree and how it compares with the main checkout.
+/// A linked (non-main) working tree and how it compares with the base branch.
 #[derive(Clone, Debug)]
 pub struct TreeInfo {
     pub wt: Worktree,
-    /// `(ahead, behind)` against the main checkout's branch.
+    /// `(ahead, behind)` against `RepoTrees::base`.
     pub ahead_behind: Option<(u32, u32)>,
     pub status: Option<RepoStatus>,
 }
 
-/// Lists the worktrees of every repository with their sync and change state. Blocking.
-pub fn load(repos: &[PathBuf]) -> Vec<RepoTrees> {
-    repos.iter().map(|r| load_repo(r)).collect()
+/// Lists the worktrees of every repository with their sync and change state. Blocking, but
+/// reads the repositories in parallel.
+pub fn load(repos: &[PathBuf], working_branch: Option<&str>) -> Vec<RepoTrees> {
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = repos.iter().map(|r| s.spawn(move || load_repo(r, working_branch))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+    })
 }
 
-fn load_repo(repo: &Path) -> RepoTrees {
-    let mut out = RepoTrees { repo: repo.to_path_buf(), ..Default::default() };
+fn load_repo(repo: &Path, working_branch: Option<&str>) -> RepoTrees {
+    // A project of worktrees still has the repositories' own checkouts at its root.
+    let repo = &git::main_checkout(repo).unwrap_or_else(|| repo.to_path_buf());
+    let mut out = RepoTrees { repo: repo.clone(), ..Default::default() };
     let list = match git::worktrees(repo) {
         Ok(list) => list,
         Err(e) => {
@@ -55,13 +68,21 @@ fn load_repo(repo: &Path) -> RepoTrees {
     };
     let mut list = list.into_iter();
     let main = list.next();
-    let base = main.as_ref().and_then(|m| m.branch.clone().or_else(|| Some(m.head.clone()).filter(|h| !h.is_empty())));
+    let working = working_branch.filter(|b| git::commit_of(repo, &format!("refs/heads/{b}")).is_some());
+    let on_main = || main.as_ref().and_then(|m| m.branch.clone().or_else(|| Some(m.head.clone()).filter(|h| !h.is_empty())));
+    out.base = working.map(str::to_string).or_else(on_main).unwrap_or_default();
     out.main_status = git::status(repo).ok();
     out.trees = list
-        .map(|wt| {
-            let tip = wt.branch.clone().unwrap_or_else(|| wt.head.clone());
-            let ahead_behind = base.as_deref().and_then(|b| git::ahead_behind(repo, b, &tip).ok());
-            let status = if wt.prunable { None } else { git::status(&wt.path).ok() };
+        .map(|mut wt| {
+            if wt.prunable {
+                return TreeInfo { wt, ahead_behind: None, status: None };
+            }
+            let ahead_behind = git::ahead_behind(repo, &out.base, &wt.head).ok();
+            let status = git::status(&wt.path).ok();
+            // A rebase detaches HEAD; keep the worktree with its branch meanwhile.
+            if wt.branch.is_none() {
+                wt.branch = status.as_ref().and_then(|s| s.unfinished.as_ref()?.branch.clone());
+            }
             TreeInfo { wt, ahead_behind, status }
         })
         .collect();
@@ -75,6 +96,7 @@ pub struct RootRow {
     pub repo: PathBuf,
     pub branch: String,
     pub changes: Option<usize>,
+    pub unfinished: Option<OpKind>,
     pub error: Option<String>,
 }
 
@@ -83,8 +105,11 @@ pub struct RootRow {
 pub struct Member {
     pub repo: PathBuf,
     pub path: PathBuf,
+    /// The branch `ahead_behind` compares with.
+    pub base: String,
     pub ahead_behind: Option<(u32, u32)>,
     pub changes: Option<usize>,
+    pub unfinished: Option<OpKind>,
     pub locked: bool,
     pub prunable: bool,
 }
@@ -95,6 +120,13 @@ pub struct BranchNode {
     pub name: String,
     pub detached: bool,
     pub members: Vec<Member>,
+}
+
+impl BranchNode {
+    /// The worktrees that are really there, for operations on the whole branch.
+    fn present(&self) -> Vec<PathBuf> {
+        self.members.iter().filter(|m| !m.prunable).map(|m| m.path.clone()).collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -109,8 +141,12 @@ impl Graph {
     }
 }
 
+fn unfinished(status: &Option<RepoStatus>) -> Option<OpKind> {
+    status.as_ref()?.unfinished.as_ref().map(|u| u.kind)
+}
+
 /// Groups worktrees by branch; detached ones by their worktree folder. Sorted by name.
-pub fn build(data: &[RepoTrees]) -> Graph {
+pub fn build(data: &[RepoTrees], show_missing: bool) -> Graph {
     let mut root = Vec::new();
     let mut nodes: BTreeMap<(String, bool), Vec<Member>> = BTreeMap::new();
     for r in data {
@@ -118,9 +154,10 @@ pub fn build(data: &[RepoTrees]) -> Graph {
             repo: r.repo.clone(),
             branch: r.main.as_ref().map(branch_label).unwrap_or_default(),
             changes: r.main_status.as_ref().map(|s| s.files.len()),
+            unfinished: unfinished(&r.main_status),
             error: r.error.clone(),
         });
-        for t in &r.trees {
+        for t in r.trees.iter().filter(|t| show_missing || !t.wt.prunable) {
             let key = match &t.wt.branch {
                 Some(b) => (b.clone(), false),
                 None => (repo_name(t.wt.path.parent().unwrap_or(&t.wt.path)), true),
@@ -128,8 +165,10 @@ pub fn build(data: &[RepoTrees]) -> Graph {
             nodes.entry(key).or_default().push(Member {
                 repo: r.repo.clone(),
                 path: t.wt.path.clone(),
+                base: r.base.clone(),
                 ahead_behind: t.ahead_behind,
                 changes: t.status.as_ref().map(|s| s.files.len()),
+                unfinished: unfinished(&t.status),
                 locked: t.wt.locked,
                 prunable: t.wt.prunable,
             });
@@ -159,7 +198,8 @@ fn node_height(rows: usize) -> f32 {
 /// Root on the left, branch nodes stacked in a column to its right, the root vertically
 /// centred against them. Returns the root's rect and one rect per node.
 pub fn layout(graph: &Graph) -> (Rect, Vec<Rect>) {
-    let heights: Vec<f32> = graph.nodes.iter().map(|n| node_height(n.members.len())).collect();
+    let height = |n: &BranchNode| node_height(n.members.len()) + if n.present().is_empty() { 0.0 } else { ACTIONS_H };
+    let heights: Vec<f32> = graph.nodes.iter().map(height).collect();
     let column_h = heights.iter().sum::<f32>() + ROW_GAP * heights.len().saturating_sub(1) as f32;
     let root_h = node_height(graph.root.len());
     let total_h = column_h.max(root_h);
@@ -184,12 +224,18 @@ pub enum GraphAction {
     OpenRepo(PathBuf),
     OpenFolder(PathBuf),
     OpenTerminal(PathBuf),
+    /// Open the dialog for an operation on a branch's worktrees; the name is for its title.
+    TreeOp(TreeOp, String, Vec<PathBuf>),
+    /// Forget the missing worktrees of these repositories; the count is for the question.
+    PruneMissing(Vec<PathBuf>, usize),
 }
 
 /// State of the Graph page for one project.
 pub struct GraphView {
     pub project_id: String,
     pub loading: bool,
+    show_missing: bool,
+    data: Vec<RepoTrees>,
     graph: Option<Graph>,
     /// Visible part of the scene; `Rect::ZERO` makes the next frame fit everything.
     scene_rect: Rect,
@@ -197,17 +243,36 @@ pub struct GraphView {
 
 impl GraphView {
     pub fn new(project_id: String) -> Self {
-        Self { project_id, loading: false, graph: None, scene_rect: Rect::ZERO }
+        Self {
+            project_id,
+            loading: false,
+            show_missing: false,
+            data: Vec::new(),
+            graph: None,
+            scene_rect: Rect::ZERO,
+        }
     }
 
-    pub fn set_data(&mut self, data: &[RepoTrees]) {
-        let graph = build(data);
+    pub fn set_data(&mut self, data: Vec<RepoTrees>) {
+        self.data = data;
+        self.loading = false;
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let graph = build(&self.data, self.show_missing);
         // Refit when the shape changes, so new nodes are not left off-screen.
         if self.graph.as_ref().is_none_or(|g| layout(g) != layout(&graph)) {
             self.scene_rect = Rect::ZERO;
         }
         self.graph = Some(graph);
-        self.loading = false;
+    }
+
+    /// Repositories that list worktrees whose folders are gone, and how many those are.
+    fn missing(&self) -> (Vec<PathBuf>, usize) {
+        let count = |r: &RepoTrees| r.trees.iter().filter(|t| t.wt.prunable).count();
+        let repos = self.data.iter().filter(|r| count(r) > 0).map(|r| r.repo.clone()).collect();
+        (repos, self.data.iter().map(count).sum())
     }
 }
 
@@ -226,6 +291,17 @@ pub fn graph_ui(ui: &mut egui::Ui, view: &mut GraphView, acts: &mut Vec<GraphAct
         ui.separator();
         if let Some(g) = &view.graph {
             ui.weak(format!("{} worktree(s) on {} branch(es)", g.worktree_count(), g.nodes.len()));
+        }
+        let (repos, missing) = view.missing();
+        if missing > 0 {
+            let toggle = ui.checkbox(&mut view.show_missing, format!("{missing} missing"));
+            if toggle.on_hover_text("Show worktrees whose folders are gone").changed() {
+                view.rebuild();
+            }
+            let hint = "Make git forget the worktrees whose folders are gone. Their branches are kept.";
+            if ui.button("Prune missing…").on_hover_text(hint).clicked() {
+                acts.push(GraphAction::PruneMissing(repos, missing));
+            }
         }
         if view.loading {
             ui.spinner();
@@ -304,6 +380,7 @@ fn root_node(ui: &mut egui::Ui, graph: &Graph, acts: &mut Vec<GraphAction>) {
                 None => {
                     ui.monospace(&row.branch);
                     changes(ui, row.changes);
+                    unfinished_tag(ui, row.unfinished);
                 }
             }
         });
@@ -334,13 +411,33 @@ fn branch_node(ui: &mut egui::Ui, n: &BranchNode, acts: &mut Vec<GraphAction>) {
                 let text = format!("↑{ahead} ↓{behind}");
                 let color = if behind > 0 { pal().yellow } else { ui.visuals().weak_text_color() };
                 ui.label(RichText::new(text).color(color).small())
-                    .on_hover_text(format!("{ahead} commit(s) not on main, {behind} on main not here"));
+                    .on_hover_text(format!("{ahead} commit(s) not on {0}, {behind} on {0} not here", m.base));
             }
             changes(ui, m.changes);
+            unfinished_tag(ui, m.unfinished);
             if m.locked {
                 ui.label(RichText::new("locked").small().weak());
             }
         });
+    }
+    let present = n.present();
+    if !present.is_empty() {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            for op in ALL_OPS {
+                if ui.small_button(format!("{}…", op.label())).on_hover_text(op.hint()).clicked() {
+                    acts.push(GraphAction::TreeOp(op, n.name.clone(), present.clone()));
+                }
+            }
+        });
+    }
+}
+
+/// Marks a checkout where a rebase or merge stopped halfway.
+fn unfinished_tag(ui: &mut egui::Ui, kind: Option<OpKind>) {
+    if let Some(kind) = kind {
+        let text = RichText::new(kind.stopped()).color(pal().red).small();
+        ui.label(text).on_hover_text("Open the repository to continue or abort it");
     }
 }
 
@@ -384,6 +481,7 @@ mod tests {
             is_main,
             locked: false,
             prunable: false,
+            bare: false,
         }
     }
 
@@ -402,14 +500,13 @@ mod tests {
                     tree("ws/z/login/web", Some("feature/login"), (2, 0), 1),
                     tree("ws/z/spike/web", None, (0, 3), 0),
                 ],
-                error: None,
+                ..Default::default()
             },
             RepoTrees {
                 repo: PathBuf::from("ws/api"),
                 main: Some(wt("ws/api", Some("develop"), true)),
-                main_status: None,
                 trees: vec![tree("ws/z/login/api", Some("feature/login"), (1, 1), 0)],
-                error: None,
+                ..Default::default()
             },
             RepoTrees { repo: PathBuf::from("ws/gone"), error: Some("not a git repository".into()), ..Default::default() },
         ]
@@ -417,7 +514,7 @@ mod tests {
 
     #[test]
     fn worktrees_group_by_branch_across_repositories() {
-        let g = build(&sample());
+        let g = build(&sample(), false);
         assert_eq!(g.root.len(), 3);
         assert_eq!((g.root[0].branch.as_str(), g.root[0].changes), ("main", Some(0)));
         assert_eq!((g.root[1].branch.as_str(), g.root[1].changes), ("develop", None));
@@ -437,13 +534,60 @@ mod tests {
 
     #[test]
     fn layout_places_nodes_right_of_the_root_without_overlap() {
-        let g = build(&sample());
+        let g = build(&sample(), false);
         let (root, rects) = layout(&g);
         assert_eq!(rects.len(), g.nodes.len());
         assert!(rects.iter().all(|r| r.left() > root.right() && r.top() >= 0.0));
         assert!(rects.windows(2).all(|w| w[0].bottom() < w[1].top()));
         let (root, rects) = layout(&Graph::default());
         assert!(rects.is_empty() && root.is_positive());
+    }
+
+    #[test]
+    fn missing_worktrees_are_hidden_until_asked_for() {
+        let mut data = sample();
+        let mut gone = tree("ws/z/old/api", Some("old"), (0, 0), 0);
+        gone.wt.prunable = true;
+        data[1].trees.push(gone);
+        let mut view = GraphView::new("p".into());
+        view.set_data(data);
+        let names = |v: &GraphView| v.graph.as_ref().unwrap().nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&view), ["feature/login", "spike"]);
+        assert_eq!(view.missing(), (vec![PathBuf::from("ws/api")], 1));
+        view.show_missing = true;
+        view.rebuild();
+        assert_eq!(names(&view), ["feature/login", "old", "spike"]);
+        assert!(view.graph.as_ref().unwrap().nodes[1].present().is_empty(), "nothing to operate on");
+    }
+
+    /// Reads a real repository: compared with the working branch, and kept in one node while
+    /// a rebase is stopped.
+    #[test]
+    fn load_compares_with_the_working_branch() {
+        use crate::git::testing::*;
+        let ws = temp_dir("graph-load");
+        let repo = seeded_repo(&ws, "shop");
+        let path = ws.join("trees").join("x").join("shop");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        git::worktree_add(&repo, &path, "x", None).unwrap();
+        commit_file(&path, "a.txt", "x\n", "on x");
+        git::run(&repo, &["branch", "v1"]).unwrap();
+        commit_file(&repo, "a.txt", "main\n", "on main");
+
+        let compare = |branch| {
+            let data = load(std::slice::from_ref(&repo), branch);
+            (data[0].base.clone(), data[0].trees[0].ahead_behind)
+        };
+        assert_eq!(compare(None), ("main".to_string(), Some((1, 1))));
+        assert_eq!(compare(Some("v1")), ("v1".to_string(), Some((1, 0))));
+        assert_eq!(compare(Some("nope")), ("main".to_string(), Some((1, 1))), "not in this repository");
+
+        git::rebase(&path, "main").unwrap_err();
+        let g = build(&load(std::slice::from_ref(&path), None), false);
+        assert_eq!((g.root[0].repo.as_path(), g.root[0].branch.as_str()), (repo.as_path(), "main"), "the root is the main checkout");
+        assert_eq!((g.nodes[0].name.as_str(), g.nodes[0].detached), ("x", false));
+        assert_eq!(g.nodes[0].members[0].unfinished, Some(OpKind::Rebase));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// Draws loading, empty and populated graphs headlessly: nothing is clicked, so
@@ -458,7 +602,7 @@ mod tests {
         let mut view = GraphView::new("p".into());
         view.loading = true;
         for data in [None, Some(Vec::new()), Some(sample())] {
-            if let Some(d) = &data {
+            if let Some(d) = data {
                 view.set_data(d);
             }
             for _ in 0..3 {

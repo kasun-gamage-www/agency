@@ -3,14 +3,15 @@
 
 use crate::board::{self, BoardAction, BoardView, GitRef, ViewPrefs};
 use crate::db::{BoardData, Db, LinkKind};
-use crate::git::{self, repo_name, Branch, FileStatus, LogLine, RepoStatus, Stash};
+use crate::git::{self, repo_name, Branch, FileStatus, LogLine, OpKind, RepoStatus, Stash, Upstream};
 use crate::store::{Project, Store};
 use crate::terminal::{self, Terminal};
 use crate::theme::{self, palette as pal};
 use crate::toast::{ToastAction, ToastKind, Toasts};
 use crate::widgets::{self, ConfirmSpec, ModalResult};
-use crate::worktree::{self, WorktreeAction, WorktreeDialog, WorktreeRequest};
+use crate::worktree::{self, RepoInfo, WorktreeAction, WorktreeDialog, WorktreeRequest};
 use crate::worktree_graph::{self, GraphAction, GraphView, RepoTrees};
+use crate::worktree_ops::{self, ForcePush, Phase, TreeDialog, TreeOp, TreeOpAction, TreeOutcome, TreePlan, ALL_OPS};
 use eframe::egui::{
     self, text::LayoutJob, Color32, FontId, RichText, Sense, TextFormat, TextStyle, TextWrapMode,
 };
@@ -22,6 +23,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 const SHOW_ACTIVITY_KEY: &str = "show_activity";
 const BOARD_PREFS_KEY: &str = "board_prefs";
 const SELECTION_KEY: &str = "last_selection";
+const WORKING_BRANCH_HINT: &str = "The branch this project's worktrees are synced onto and merged into";
 
 #[derive(Clone, PartialEq)]
 enum Selection {
@@ -43,7 +45,7 @@ enum SavedSelection {
 }
 
 /// The ⋯ menu with a project's less frequent actions, in the sidebar and the page header.
-fn project_menu(ui: &mut egui::Ui, i: usize, has_repos: bool, acts: &mut Vec<Action>) {
+fn project_menu(ui: &mut egui::Ui, i: usize, project: &Project, acts: &mut Vec<Action>) {
     ui.menu_button("⋯", |ui| {
         if ui.button("Choose repositories…").clicked() {
             acts.push(Action::OpenManage(i));
@@ -53,13 +55,21 @@ fn project_menu(ui: &mut egui::Ui, i: usize, has_repos: bool, acts: &mut Vec<Act
             acts.push(Action::AddRepos(Some(i)));
             ui.close_menu();
         }
-        let worktree = ui.add_enabled(has_repos, egui::Button::new("New worktree…"));
+        let worktree = ui.add_enabled(!project.repos.is_empty(), egui::Button::new("New worktree…"));
         if worktree
             .on_hover_text("Create one branch as a git worktree in the project's repositories")
             .on_disabled_hover_text("Add a repository first")
             .clicked()
         {
             acts.push(Action::OpenWorktree { project: Some(i), repo: None });
+            ui.close_menu();
+        }
+        if ui.button("Working branch…").on_hover_text(WORKING_BRANCH_HINT).clicked() {
+            acts.push(Action::OpenWorkingBranch(i));
+            ui.close_menu();
+        }
+        if project.working_branch.is_some() && ui.button("Clear working branch").clicked() {
+            acts.push(Action::SetWorkingBranch(i, None));
             ui.close_menu();
         }
         ui.separator();
@@ -135,6 +145,14 @@ enum Action {
     /// Open the New-worktree dialog for a project's repositories, or for one repository.
     OpenWorktree { project: Option<usize>, repo: Option<PathBuf> },
     Worktree(WorktreeAction),
+    OpenWorkingBranch(usize),
+    SetWorkingBranch(usize, Option<String>),
+    /// Open the Sync, Merge or Remove dialog for some worktrees; `title` names them.
+    OpenTreeOp { op: TreeOp, title: String, project: Option<usize>, trees: Vec<PathBuf> },
+    TreeOp(TreeOpAction),
+    AskForcePush(Vec<ForcePush>),
+    ForcePush(Vec<ForcePush>),
+    PruneWorktrees(Vec<PathBuf>),
     // Current project board
     Board(BoardAction),
     // Current project graph
@@ -153,6 +171,9 @@ enum Action {
     CreateBranch(String),
     DeleteBranch(String, bool),
     Merge(String),
+    /// Finish or give up on an operation that stopped on a conflict.
+    ContinueOp(OpKind),
+    AbortOp(OpKind),
     StashPush,
     StashApply(String, bool),
     StashDrop(String),
@@ -162,6 +183,8 @@ enum Action {
 #[derive(Clone, Debug, PartialEq)]
 enum OpFollow {
     None,
+    /// Part of a batch that sums itself up in one toast, so this only goes to Activity.
+    Batch,
     /// Clear the commit box after a successful commit, unless it was edited meanwhile.
     ClearCommitMsg(String),
     ClearNewBranch(String),
@@ -177,13 +200,18 @@ struct RepoLoad {
     status: Result<RepoStatus, String>,
     branches: Vec<Branch>,
     stashes: Vec<Stash>,
+    /// Set when the branch was rewritten since it was pushed, and may replace its upstream.
+    force_push: Option<Upstream>,
 }
 
 impl RepoLoad {
     fn read(path: &Path, all_branches: bool, limit: usize) -> Self {
+        let status = git::status(path);
+        let diverged = status.as_ref().ok().filter(|s| s.ahead > 0 && s.behind > 0 && s.unfinished.is_none());
         Self {
             log: git::log(path, all_branches, limit),
-            status: git::status(path),
+            force_push: diverged.and_then(|s| git::replaceable_upstream(path, &s.branch)),
+            status,
             branches: git::branches(path).unwrap_or_default(),
             stashes: git::stashes(path).unwrap_or_default(),
         }
@@ -198,11 +226,27 @@ enum TaskMsg {
     /// Branches and commits found in a project's repositories, for linking to tickets.
     BoardRefs { project_id: String, refs: Vec<GitRef>, manual: bool },
     /// A worktree batch finished; `created` holds the new working trees that succeeded.
-    WorktreesDone { project_name: String, branch: String, add_project: bool, attempted: usize, created: Vec<PathBuf> },
+    WorktreesDone {
+        project_name: String,
+        /// Id of the project the worktrees were made from.
+        source: Option<String>,
+        branch: String,
+        add_project: bool,
+        attempted: usize,
+        created: Vec<PathBuf>,
+    },
+    /// Branches of the repositories in the New-worktree dialog.
+    WorktreeInfo(Vec<(PathBuf, RepoInfo)>),
+    /// What the Sync, Merge or Remove dialog would do; `gen` drops answers to older requests.
+    TreePlans { gen: u64, plans: Vec<TreePlan> },
+    /// One worktree of a Sync, Merge or Remove is done.
+    TreeRow { gen: u64, op: TreeOp, plan: Box<TreePlan>, outcome: TreeOutcome },
+    TreeOpDone { gen: u64, op: TreeOp, done: usize, attempted: usize },
+    Pruned { failed: usize },
     /// A board read on a worker thread; gen drops answers to older requests.
     BoardLoaded { project_id: String, gen: u64, result: Result<Box<BoardData>, String> },
     /// The worktrees of a project's repositories, for its Graph.
-    Graph { project_id: String, data: Vec<RepoTrees> },
+    Graph { project_id: String, gen: u64, data: Vec<RepoTrees> },
 }
 
 struct LogEntry {
@@ -232,6 +276,7 @@ struct RepoView {
     branches: Vec<Branch>,
     stashes: Vec<Stash>,
     new_branch: String,
+    force_push: Option<Upstream>,
     /// True until the first background load arrives, and again while reloading.
     loading: bool,
     /// Bumped by every load request, so only the newest answer is applied.
@@ -260,6 +305,7 @@ impl RepoView {
             branches: Vec::new(),
             stashes: Vec::new(),
             new_branch: String::new(),
+            force_push: None,
             loading: true,
             gen: 0,
         }
@@ -279,6 +325,7 @@ impl RepoView {
         }
         self.branches = load.branches;
         self.stashes = load.stashes;
+        self.force_push = load.force_push;
         match load.status {
             Ok(s) => {
                 self.status = Some(s);
@@ -352,6 +399,8 @@ pub struct AgencyApp {
     board_loading: Option<(String, u64)>,
     board_gen: u64,
     graph_view: Option<GraphView>,
+    /// Bumped by every Graph request, so only the newest answer is shown.
+    graph_gen: u64,
     /// View settings per project id, saved with the window state.
     board_prefs: HashMap<String, ViewPrefs>,
     summaries: HashMap<PathBuf, Result<RepoStatus, String>>,
@@ -370,6 +419,11 @@ pub struct AgencyApp {
     rename_project: Option<(usize, String)>,
     manage_project: Option<usize>,
     worktree_dialog: Option<WorktreeDialog>,
+    /// A project's working branch being typed.
+    working_branch: Option<(usize, String)>,
+    /// The open Sync, Merge or Remove dialog.
+    tree_dialog: Option<TreeDialog>,
+    tree_gen: u64,
     /// The open confirmation: what it asks, what runs on confirm, and whether it is armed.
     confirm: Option<(ConfirmSpec, Action, bool)>,
     error: Option<String>,
@@ -394,6 +448,7 @@ impl AgencyApp {
             board_loading: None,
             board_gen: 0,
             graph_view: None,
+            graph_gen: 0,
             summaries: HashMap::new(),
             loading: HashSet::new(),
             running: HashMap::new(),
@@ -413,6 +468,9 @@ impl AgencyApp {
             rename_project: None,
             manage_project: None,
             worktree_dialog: None,
+            working_branch: None,
+            tree_dialog: None,
+            tree_gen: 0,
             confirm: None,
             error: None,
         };
@@ -493,18 +551,19 @@ impl AgencyApp {
         }
     }
 
-    /// Logs a git operation's outcome to Activity and says how it went in a toast.
-    fn record(&mut self, repo: &Path, label: &str, result: Result<String, String>) {
+    /// Logs a git operation's outcome to Activity and, unless it is part of a batch, says
+    /// how it went in a toast.
+    fn record(&mut self, repo: &Path, label: &str, result: Result<String, String>, batch: bool) {
         let name = repo_name(repo);
         match result {
             Ok(output) => {
-                // Staging shows up in the file lists straight away, so it needs no toast, and
-                // a worktree batch gets one summary toast when it finishes.
-                if !matches!(label, "Stage" | "Unstage") && !label.starts_with("New worktree") {
+                // Staging shows up in the file lists straight away, so it needs no toast.
+                if !batch && !matches!(label, "Stage" | "Unstage") {
                     self.toasts.push(ToastKind::Success, format!("{label} done in {name}"));
                 }
                 self.activity.push(LogEntry { context: name, label: label.to_string(), ok: true, output });
             }
+            Err(e) if batch => self.log_failure(name, label, e),
             Err(e) => self.log_error(name.clone(), label, &format!("{label} failed in {name}"), e),
         }
     }
@@ -522,6 +581,11 @@ impl AgencyApp {
     fn log_error(&mut self, context: String, label: &str, toast: &str, output: String) {
         let button = (!self.show_activity).then_some(("Details", ToastAction::OpenActivity));
         self.toasts.push_with(ToastKind::Error, toast, button);
+        self.log_failure(context, label, output);
+    }
+
+    /// Adds a failure to Activity without a toast.
+    fn log_failure(&mut self, context: String, label: &str, output: String) {
         self.activity.push(LogEntry { context, label: label.to_string(), ok: false, output });
         if !self.show_activity {
             self.unseen_errors += 1;
@@ -598,9 +662,19 @@ impl AgencyApp {
         });
     }
 
+    fn is_busy(&self, repo: &Path) -> bool {
+        self.running.get(repo).copied().unwrap_or(0) > 0
+    }
+
+    fn mark_done(&mut self, repo: &Path) {
+        if let Some(n) = self.running.get_mut(repo) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
     fn finish_op(&mut self, repo: &Path, ok: bool, follow: OpFollow) {
         match follow {
-            OpFollow::None => {}
+            OpFollow::None | OpFollow::Batch => {}
             OpFollow::ClearCommitMsg(sent) => {
                 if let Some(view) = self.repo_view.as_mut().filter(|v| ok && v.path == repo && v.commit_msg.trim() == sent) {
                     view.commit_msg.clear();
@@ -670,11 +744,9 @@ impl AgencyApp {
                     }
                 }
                 TaskMsg::Op { repo, label, result, follow } => {
-                    if let Some(n) = self.running.get_mut(&repo) {
-                        *n = n.saturating_sub(1);
-                    }
+                    self.mark_done(&repo);
                     let ok = result.is_ok();
-                    self.record(&repo, &label, result);
+                    self.record(&repo, &label, result, follow == OpFollow::Batch);
                     self.finish_op(&repo, ok, follow);
                     self.after_change(&repo);
                 }
@@ -695,15 +767,40 @@ impl AgencyApp {
                         Err(e) => self.notify_error("Board", format!("Could not load the board:\n{e}")),
                     }
                 }
-                TaskMsg::Graph { project_id, data } => {
-                    if let Some(view) = self.graph_view.as_mut().filter(|v| v.project_id == project_id) {
-                        view.set_data(&data);
+                TaskMsg::Graph { project_id, gen, data } => {
+                    let newest = gen == self.graph_gen;
+                    if let Some(view) = self.graph_view.as_mut().filter(|v| newest && v.project_id == project_id) {
+                        view.set_data(data);
                     }
                 }
-                TaskMsg::WorktreesDone { project_name, branch, add_project, attempted, created } => {
-                    if let Selection::Graph(i) = self.selection {
-                        self.open_graph(i);
+                TaskMsg::WorktreeInfo(infos) => {
+                    if let Some(dlg) = self.worktree_dialog.as_mut() {
+                        dlg.set_info(infos);
                     }
+                }
+                TaskMsg::TreePlans { gen, plans } => {
+                    if let Some(dlg) = self.tree_dialog.as_mut().filter(|d| d.gen == gen) {
+                        dlg.set_plans(plans);
+                    }
+                }
+                TaskMsg::TreeRow { gen, op, plan, outcome } => self.finish_tree(gen, op, &plan, outcome),
+                TaskMsg::TreeOpDone { gen, op, done, attempted } => {
+                    if let Some(dlg) = self.tree_dialog.as_mut().filter(|d| d.gen == gen) {
+                        dlg.phase = Phase::Done;
+                    }
+                    self.refresh_graph();
+                    self.batch_toast(op.summary(done, attempted), done == attempted);
+                }
+                TaskMsg::Pruned { failed } => {
+                    self.refresh_graph();
+                    let text = match failed {
+                        0 => "Pruned missing worktrees".to_string(),
+                        n => format!("Could not prune worktrees in {n} repositories"),
+                    };
+                    self.batch_toast(text, failed == 0);
+                }
+                TaskMsg::WorktreesDone { project_name, source, branch, add_project, attempted, created } => {
+                    self.refresh_graph();
                     let made = created.len();
                     let (kind, mut text) = match made {
                         n if n == attempted && n == 1 => (ToastKind::Success, format!("Created a worktree for {branch}")),
@@ -712,20 +809,34 @@ impl AgencyApp {
                         n => (ToastKind::Error, format!("Created {n} of {attempted} worktrees for {branch}")),
                     };
                     if add_project && made > 0 {
-                        text.push_str(&format!(" in the new project \"{project_name}\""));
-                        self.store.projects.push(Project::new(project_name));
-                        let i = self.store.projects.len() - 1;
+                        // More repositories for a branch made earlier join the project it has.
+                        let same = |p: &Project| p.name == project_name && source.is_some() && p.source_project == source;
+                        let i = match self.store.projects.iter().position(same) {
+                            Some(i) => {
+                                text.push_str(&format!(" in \"{project_name}\""));
+                                i
+                            }
+                            None => {
+                                text.push_str(&format!(" in the new project \"{project_name}\""));
+                                self.store.projects.push(Project { source_project: source, ..Project::new(project_name) });
+                                self.store.projects.len() - 1
+                            }
+                        };
                         self.add_repos(created, Some(i));
                         self.select(Selection::Project(i));
                     }
-                    if kind == ToastKind::Error {
-                        // The failures themselves are already in Activity, one per repository.
-                        self.toasts.push_with(kind, text, Some(("Details", ToastAction::OpenActivity)));
-                    } else {
-                        self.toasts.push(kind, text);
-                    }
+                    self.batch_toast(text, kind != ToastKind::Error);
                 }
             }
+        }
+    }
+
+    /// Sums up a batch whose failures are already in Activity, one per repository.
+    fn batch_toast(&mut self, text: String, ok: bool) {
+        if ok {
+            self.toasts.push(ToastKind::Success, text);
+        } else {
+            self.toasts.push_with(ToastKind::Error, text, Some(("Details", ToastAction::OpenActivity)));
         }
     }
 
@@ -822,6 +933,7 @@ impl AgencyApp {
     /// and lists its worktrees again on a background thread.
     fn open_graph(&mut self, i: usize) {
         let Some(project) = self.store.projects.get(i) else { return };
+        let working = self.store.working_branch_for(Some(i));
         if self.graph_view.as_ref().is_none_or(|v| v.project_id != project.id) {
             self.graph_view = Some(GraphView::new(project.id.clone()));
         }
@@ -829,12 +941,21 @@ impl AgencyApp {
             view.loading = true;
         }
         let (project_id, repos) = (project.id.clone(), project.repos.clone());
+        self.graph_gen += 1;
+        let gen = self.graph_gen;
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let data = worktree_graph::load(&repos);
-            let _ = tx.send(TaskMsg::Graph { project_id, data });
+            let data = worktree_graph::load(&repos, working.as_deref());
+            let _ = tx.send(TaskMsg::Graph { project_id, gen, data });
             ctx.request_repaint();
         });
+    }
+
+    /// Reads the Graph again if it is on screen.
+    fn refresh_graph(&mut self) {
+        if let Selection::Graph(i) = self.selection {
+            self.open_graph(i);
+        }
     }
 
     fn handle_graph_action(&mut self, action: GraphAction) {
@@ -845,6 +966,16 @@ impl AgencyApp {
             GraphAction::OpenRepo(path) => self.select(Selection::Repo(path)),
             GraphAction::OpenFolder(path) => open_folder(&path),
             GraphAction::OpenTerminal(path) => self.handle(Action::OpenTerminal(path)),
+            GraphAction::TreeOp(op, title, trees) => self.open_tree_dialog(op, title, Some(i), trees),
+            GraphAction::PruneMissing(repos, count) => {
+                let message = format!(
+                    "Forget {count} missing worktree(s) in {} repositories?\n\
+                     Their folders are already gone and their branches are kept. If a folder is only on a drive \
+                     that isn't connected, cancel and connect it first.",
+                    repos.len()
+                );
+                self.confirm = Some((ConfirmSpec::plain("Prune missing worktrees", message, "Prune"), Action::PruneWorktrees(repos), false));
+            }
         }
     }
 
@@ -996,7 +1127,16 @@ impl AgencyApp {
             return;
         }
         let location = self.store.worktree_root_for(project);
-        self.worktree_dialog = Some(WorktreeDialog::new(project, base_name, repos, location));
+        let settings = project.or_else(|| self.store.project_of(&repos[0], None));
+        let always = project.map(|i| self.store.projects[i].always_repos.clone()).unwrap_or_default();
+        let mut dlg = WorktreeDialog::new(project, base_name, repos.clone(), &always, location);
+        dlg.working_branch = self.store.working_branch_for(settings);
+        self.worktree_dialog = Some(dlg);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(TaskMsg::WorktreeInfo(worktree::load_info(&repos)));
+            ctx.request_repaint();
+        });
     }
 
     fn handle_worktree_action(&mut self, action: WorktreeAction) {
@@ -1027,6 +1167,12 @@ impl AgencyApp {
                 self.save();
                 self.toasts.push(ToastKind::Success, "Saved as the default worktree location");
             }
+            WorktreeAction::SetAlways(repo, always) => {
+                if let Some(i) = self.worktree_dialog.as_ref().and_then(|d| d.project) {
+                    self.store.set_always(i, &repo, always);
+                    self.save();
+                }
+            }
             WorktreeAction::Close => self.worktree_dialog = None,
         }
     }
@@ -1043,6 +1189,10 @@ impl AgencyApp {
         for repo in &req.repos {
             *self.running.entry(repo.clone()).or_default() += 1;
         }
+        let made_from = req.project.or_else(|| self.store.project_of(&req.repos[0], None));
+        let source = made_from
+            .and_then(|i| self.store.projects.get(i))
+            .map(|p| p.source_project.clone().unwrap_or_else(|| p.id.clone()));
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let label = format!("New worktree {}", req.branch);
@@ -1063,11 +1213,12 @@ impl AgencyApp {
                 if result.is_ok() {
                     created.push(dest);
                 }
-                let _ = tx.send(TaskMsg::Op { repo: repo.clone(), label: label.clone(), result, follow: OpFollow::None });
+                let _ = tx.send(TaskMsg::Op { repo: repo.clone(), label: label.clone(), result, follow: OpFollow::Batch });
                 ctx.request_repaint();
             }
             let _ = tx.send(TaskMsg::WorktreesDone {
                 project_name: req.project_name,
+                source,
                 branch: req.branch,
                 add_project: req.add_project,
                 attempted: req.repos.len(),
@@ -1075,6 +1226,196 @@ impl AgencyApp {
             });
             ctx.request_repaint();
         });
+    }
+
+    /// Opens the Sync, Merge or Remove dialog and starts checking the worktrees.
+    fn open_tree_dialog(&mut self, op: TreeOp, title: String, project: Option<usize>, trees: Vec<PathBuf>) {
+        let mut dlg = TreeDialog::new(
+            op,
+            title,
+            project.and_then(|i| self.store.projects.get(i)).map(|p| p.id.clone()),
+            trees,
+            self.store.working_branch_for(project),
+        );
+        let owner = project.and_then(|i| self.store.working_branch_owner(i));
+        dlg.base_owner = owner.map(|i| self.store.projects[i].name.clone());
+        dlg.terminals = dlg.trees.iter().filter_map(|t| self.terminals.get(t)).map(|t| t.tabs.len()).sum();
+        self.tree_dialog = Some(dlg);
+        self.spawn_tree_plan();
+    }
+
+    fn spawn_tree_plan(&mut self) {
+        let Some(dlg) = self.tree_dialog.as_mut() else { return };
+        self.tree_gen += 1;
+        let gen = self.tree_gen;
+        dlg.start_planning(gen);
+        let (op, trees, base) = (dlg.op, dlg.trees.clone(), dlg.base.trim().to_string());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let plans = worktree_ops::plan(op, &trees, &base);
+            let _ = tx.send(TaskMsg::TreePlans { gen, plans });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_tree_op(&mut self, action: TreeOpAction) {
+        match action {
+            TreeOpAction::Plan => self.spawn_tree_plan(),
+            TreeOpAction::Run => self.run_tree_op(),
+            TreeOpAction::Close => self.tree_dialog = None,
+            TreeOpAction::Open(path) => {
+                self.tree_dialog = None;
+                self.select(Selection::Repo(path));
+                if let Some(view) = self.repo_view.as_mut() {
+                    view.tab = Tab::Changes;
+                }
+            }
+            TreeOpAction::ForcePush(pushes) => self.ask_force_push(pushes),
+            TreeOpAction::Next(op, trees) => {
+                let Some(old) = self.tree_dialog.take() else { return };
+                let project = self.store.projects.iter().position(|p| Some(&p.id) == old.project_id.as_ref());
+                self.open_tree_dialog(op, old.title, project, trees);
+                // Carry on with the same branch even if it wasn't saved to the project.
+                if let Some(dlg) = self.tree_dialog.as_mut().filter(|d| d.base != old.base) {
+                    dlg.base = old.base;
+                    dlg.save_base = old.save_base;
+                    self.spawn_tree_plan();
+                }
+            }
+        }
+    }
+
+    /// Runs the dialog's ticked worktrees one after another on a background thread. Each
+    /// reports on its own, so one failure never stops the others.
+    fn run_tree_op(&mut self) {
+        let Some(dlg) = self.tree_dialog.as_ref() else { return };
+        let (gen, op, jobs) = (dlg.gen, dlg.op, dlg.jobs());
+        if jobs.is_empty() {
+            return;
+        }
+        if let Some(j) = jobs.iter().find(|j| self.is_busy(&j.plan.path) || self.is_busy(j.plan.affected())) {
+            let name = repo_name(&j.plan.path);
+            self.toasts.push(ToastKind::Info, format!("Wait for the running git operation in {name} to finish"));
+            return;
+        }
+        if let (Some(base), Some(id)) = (dlg.base_to_save(), dlg.project_id.clone()) {
+            let project = self.store.projects.iter().position(|p| p.id == id);
+            if let Some(owner) = project.and_then(|i| self.store.working_branch_owner(i)) {
+                self.store.projects[owner].working_branch = Some(base);
+                self.save();
+            }
+        }
+        if let Some(dlg) = self.tree_dialog.as_mut() {
+            dlg.phase = Phase::Running;
+        }
+        let mut closed_terminals = false;
+        for j in &jobs {
+            *self.running.entry(j.plan.affected().to_path_buf()).or_default() += 1;
+            // A shell keeps its folder in use, so Windows would refuse to delete it.
+            closed_terminals |= op == TreeOp::Remove && self.terminals.remove(&j.plan.path).is_some();
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            if closed_terminals {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            let attempted = jobs.len();
+            let mut done = 0;
+            for job in jobs {
+                let outcome = worktree_ops::run(&job);
+                done += usize::from(outcome.result.is_ok());
+                let _ = tx.send(TaskMsg::TreeRow { gen, op, plan: Box::new(job.plan), outcome });
+                ctx.request_repaint();
+            }
+            let _ = tx.send(TaskMsg::TreeOpDone { gen, op, done, attempted });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Records one finished worktree of a Sync, Merge or Remove.
+    fn finish_tree(&mut self, gen: u64, op: TreeOp, plan: &TreePlan, outcome: TreeOutcome) {
+        self.mark_done(plan.affected());
+        let label = format!("{} {}", op.label(), if plan.branch.is_empty() { "worktree" } else { &plan.branch });
+        self.record(&plan.path, &label, outcome.result.clone(), true);
+        if let Some(dlg) = self.tree_dialog.as_mut().filter(|d| d.gen == gen) {
+            dlg.set_outcome(&plan.path, outcome);
+        }
+        if op == TreeOp::Remove && !plan.path.exists() {
+            self.handle(Action::RemoveRepo(plan.path.clone()));
+            self.after_change(&plan.main);
+            return;
+        }
+        self.after_change(&plan.path);
+        if plan.affected() != plan.path {
+            self.after_change(plan.affected());
+        }
+    }
+
+    fn prune_worktrees(&mut self, repos: Vec<PathBuf>) {
+        for repo in &repos {
+            *self.running.entry(repo.clone()).or_default() += 1;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut failed = 0;
+            for repo in repos {
+                let result = git::worktree_prune(&repo);
+                failed += usize::from(result.is_err());
+                let _ = tx.send(TaskMsg::Op { repo, label: "Prune worktrees".into(), result, follow: OpFollow::Batch });
+                ctx.request_repaint();
+            }
+            let _ = tx.send(TaskMsg::Pruned { failed });
+            ctx.request_repaint();
+        });
+    }
+
+    fn ask_force_push(&mut self, pushes: Vec<ForcePush>) {
+        let names: Vec<String> =
+            pushes.iter().map(|p| format!("{} in {}", p.upstream.label, repo_name(&p.path))).collect();
+        let message = format!(
+            "Replace what was pushed before with the rewritten local branch?\n\n{}\n\n\
+             The push is refused if someone else has pushed there in the meantime.",
+            names.join("\n")
+        );
+        self.confirm = Some((ConfirmSpec::danger("Force push", message, "Force push"), Action::ForcePush(pushes), false));
+    }
+
+    fn force_push(&mut self, pushes: Vec<ForcePush>) {
+        for ForcePush { path, branch, upstream } in pushes {
+            if self.is_busy(&path) {
+                let name = repo_name(&path);
+                self.toasts.push(ToastKind::Info, format!("Wait for the running git operation in {name} to finish"));
+                continue;
+            }
+            if let Some(dlg) = self.tree_dialog.as_mut() {
+                dlg.clear_force_push(&path);
+            }
+            self.spawn_repo_op(path, "Force push", OpFollow::None, move |r| git::push_with_lease(r, &branch, &upstream));
+        }
+    }
+
+    fn open_working_branch(&mut self, i: usize) {
+        let Some(p) = self.store.projects.get(i) else { return };
+        // Suggest the branch every repository's own checkout is on, if they agree.
+        let known: Vec<&RepoStatus> = p.repos.iter().filter_map(|r| self.summaries.get(r)?.as_ref().ok()).collect();
+        let shared = known.first().map(|s| s.branch.clone()).filter(|b| {
+            known.iter().all(|s| s.main_checkout.is_none() && s.branch == *b) && worktree::branch_name_error(b).is_none()
+        });
+        let text = self.store.working_branch_for(Some(i)).or(shared).unwrap_or_default();
+        self.working_branch = Some((i, text));
+    }
+
+    fn set_working_branch(&mut self, i: usize, branch: Option<String>) {
+        let Some(p) = self.store.projects.get_mut(i) else { return };
+        p.working_branch = branch;
+        let name = p.name.clone();
+        self.save();
+        self.refresh_graph();
+        let text = match self.store.working_branch_for(Some(i)) {
+            Some(b) => format!("The working branch of \"{name}\" is {b}"),
+            None => format!("\"{name}\" no longer has a working branch"),
+        };
+        self.toasts.push(ToastKind::Success, text);
     }
 
     // -------------------------------------------------------------- actions
@@ -1113,6 +1454,9 @@ impl AgencyApp {
                 self.terminals.remove(&path);
                 if self.selection == Selection::Repo(path.clone()) {
                     self.selection = Selection::None;
+                }
+                // Not kept for later: a new worktree can appear at the same path.
+                if self.repo_view.as_ref().is_some_and(|v| v.path == path) {
                     self.repo_view = None;
                 }
                 self.save();
@@ -1136,7 +1480,7 @@ impl AgencyApp {
             }
             Action::DeleteProject(i) => {
                 if i < self.store.projects.len() {
-                    let project = self.store.projects.remove(i);
+                    let project = self.store.remove_project(i);
                     if let Some(Err(e)) = self.db.as_mut().map(|db| db.delete_board_for_project(&project.id)) {
                         self.notify_error("Board", format!("Could not delete the board for {}:\n{e}", project.name));
                     }
@@ -1230,6 +1574,13 @@ impl AgencyApp {
             }
             Action::OpenWorktree { project, repo } => self.open_worktree_dialog(project, repo),
             Action::Worktree(action) => self.handle_worktree_action(action),
+            Action::OpenWorkingBranch(i) => self.open_working_branch(i),
+            Action::SetWorkingBranch(i, branch) => self.set_working_branch(i, branch),
+            Action::OpenTreeOp { op, title, project, trees } => self.open_tree_dialog(op, title, project, trees),
+            Action::TreeOp(action) => self.handle_tree_op(action),
+            Action::AskForcePush(pushes) => self.ask_force_push(pushes),
+            Action::ForcePush(pushes) => self.force_push(pushes),
+            Action::PruneWorktrees(repos) => self.prune_worktrees(repos),
             Action::Board(BoardAction::Confirm { spec, then }) => {
                 self.confirm = Some((spec, Action::Board(*then), false));
             }
@@ -1282,6 +1633,14 @@ impl AgencyApp {
                 self.spawn_repo_op(repo, "Delete branch", follow, move |r| git::delete_branch(r, &b, force));
             }
             Action::Merge(b) => self.spawn_repo_op(repo, "Merge", none, move |r| git::merge(r, &b)),
+            Action::ContinueOp(kind) => {
+                let label = format!("Continue {}", kind.label().to_lowercase());
+                self.spawn_repo_op(repo, &label, none, move |r| git::continue_op(r, kind));
+            }
+            Action::AbortOp(kind) => {
+                let label = format!("Abort {}", kind.label().to_lowercase());
+                self.spawn_repo_op(repo, &label, none, move |r| git::abort_op(r, kind));
+            }
             Action::StashPush => self.spawn_repo_op(repo, "Stash", none, git::stash_push),
             Action::StashApply(s, pop) => {
                 let label = if pop { "Stash pop" } else { "Stash apply" };
@@ -1359,6 +1718,10 @@ impl AgencyApp {
         match self.summaries.get(repo) {
             None => RichText::new("…").weak(),
             Some(Err(_)) => RichText::new("unavailable").color(pal().red),
+            Some(Ok(RepoStatus { unfinished: Some(u), .. })) => {
+                let text = format!("{} {}", u.branch.as_deref().unwrap_or_default(), u.kind.stopped());
+                RichText::new(text.trim()).color(pal().red).small()
+            }
             Some(Ok(s)) => {
                 let mut t = s.branch.clone();
                 if s.ahead > 0 {
@@ -1521,7 +1884,7 @@ impl AgencyApp {
                                 acts.push(Action::Select(sel));
                             }
                         }
-                        project_menu(ui, i, !project.repos.is_empty(), acts);
+                        project_menu(ui, i, project, acts);
                     });
                     if project.repos.is_empty() {
                         widgets::empty_hint(ui, "No repositories. Use ⋯ to add some.");
@@ -1617,7 +1980,7 @@ impl AgencyApp {
                 }
             }
             ui.separator();
-            project_menu(ui, i, !project.repos.is_empty(), acts);
+            project_menu(ui, i, project, acts);
         });
     }
 
@@ -1665,6 +2028,40 @@ impl AgencyApp {
         }
     }
 
+    /// The project's working branch and, if it has worktrees among its repositories, what
+    /// can be done with them.
+    fn working_branch_bar(&self, ui: &mut egui::Ui, i: usize, project: &Project, acts: &mut Vec<Action>) {
+        let linked = |r: &&PathBuf| matches!(self.summaries.get(*r), Some(Ok(s)) if s.main_checkout.is_some());
+        let trees: Vec<PathBuf> = project.repos.iter().filter(linked).cloned().collect();
+        ui.horizontal(|ui| {
+            ui.weak("Working branch:").on_hover_text(WORKING_BRANCH_HINT);
+            match self.store.working_branch_for(Some(i)) {
+                Some(b) => {
+                    ui.monospace(b);
+                    if project.working_branch.is_none() {
+                        ui.weak("(from the project it was made from)");
+                    }
+                }
+                None => {
+                    ui.weak("not set");
+                }
+            }
+            if ui.small_button("Change…").on_hover_text(WORKING_BRANCH_HINT).clicked() {
+                acts.push(Action::OpenWorkingBranch(i));
+            }
+            if !trees.is_empty() {
+                ui.separator();
+                ui.weak("Worktrees:");
+                for op in ALL_OPS {
+                    if ui.button(format!("{}…", op.label())).on_hover_text(op.hint()).clicked() {
+                        let (title, trees) = (project.name.clone(), trees.clone());
+                        acts.push(Action::OpenTreeOp { op, title, project: Some(i), trees });
+                    }
+                }
+            }
+        });
+    }
+
     fn project_overview(&self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Action>) {
         let Some(project) = self.store.projects.get(i) else { return };
         self.project_header(ui, i, acts);
@@ -1694,6 +2091,7 @@ impl AgencyApp {
                 acts.push(Action::OpenWorktree { project: Some(i), repo: None });
             }
         });
+        self.working_branch_bar(ui, i, project, acts);
         ui.separator();
         if project.repos.is_empty() {
             let hint = "Add the git repositories that make up this project to see their status side by side.";
@@ -1727,7 +2125,13 @@ impl AgencyApp {
                             ui.label("");
                         }
                         Some(Ok(s)) => {
-                            ui.monospace(&s.branch);
+                            ui.horizontal(|ui| {
+                                ui.monospace(s.working_on());
+                                if let Some(u) = &s.unfinished {
+                                    ui.colored_label(pal().red, u.kind.stopped())
+                                        .on_hover_text("Open the repository to continue or abort it");
+                                }
+                            });
                             match &s.upstream {
                                 Some(up) => {
                                     let text = if s.ahead == 0 && s.behind == 0 {
@@ -1792,6 +2196,20 @@ impl AgencyApp {
             }
         }
 
+        if let Some((i, text)) = self.working_branch.as_mut() {
+            match widgets::prompt_modal(ctx, "Working branch", WORKING_BRANCH_HINT, "Save", text) {
+                Some(Some(b)) => match worktree::branch_name_error(&b) {
+                    Some(why) => self.toasts.push(ToastKind::Error, why),
+                    None => {
+                        acts.push(Action::SetWorkingBranch(*i, Some(b)));
+                        self.working_branch = None;
+                    }
+                },
+                Some(None) => self.working_branch = None,
+                None => {}
+            }
+        }
+
         if let Some(i) = self.manage_project {
             let mut open = true;
             if let Some(project) = self.store.projects.get(i) {
@@ -1838,6 +2256,12 @@ impl AgencyApp {
             let mut wt_acts = Vec::new();
             worktree::dialog_ui(ctx, dlg, &mut wt_acts);
             acts.extend(wt_acts.into_iter().map(Action::Worktree));
+        }
+
+        if let Some(dlg) = self.tree_dialog.as_mut() {
+            let mut op_acts = Vec::new();
+            worktree_ops::dialog_ui(ctx, dlg, &mut op_acts);
+            acts.extend(op_acts.into_iter().map(Action::TreeOp));
         }
 
         if let Some((spec, action, armed)) = self.confirm.as_mut() {
@@ -1889,11 +2313,15 @@ impl eframe::App for AgencyApp {
             Selection::Board(i) => self.project_board(ui, i, &mut acts),
             Selection::Graph(i) => self.project_graph(ui, i, &mut acts),
             Selection::Repo(_) => {
-                let crumb = self.repo_view.as_ref().and_then(|v| self.breadcrumb(&v.path));
-                if let Some(view) = self.repo_view.as_mut() {
-                    let busy = self.running.get(&view.path).copied().unwrap_or(0) > 0;
+                let context = self.repo_view.as_ref().map(|v| {
+                    let main = v.status.as_ref().and_then(|s| s.main_checkout.as_deref());
+                    let project = self.store.project_of(&v.path, main);
+                    let working = self.store.working_branch_for(project);
+                    RepoContext { busy: self.is_busy(&v.path), crumb: self.breadcrumb(&v.path), project, working }
+                });
+                if let (Some(view), Some(context)) = (self.repo_view.as_mut(), context) {
                     let terms = self.terminals.get_mut(&view.path);
-                    repo_ui(ui, view, terms, busy, crumb, &mut acts);
+                    repo_ui(ui, view, terms, context, &mut acts);
                 }
             }
         });
@@ -1911,14 +2339,25 @@ impl eframe::App for AgencyApp {
 
 // --------------------------------------------------------------- repo view
 
+/// What a repository page needs to know about the rest of the app.
+struct RepoContext {
+    /// A git operation is running here.
+    busy: bool,
+    /// The project page to go back to.
+    crumb: Option<(String, Selection)>,
+    /// The project whose settings apply, and its working branch.
+    project: Option<usize>,
+    working: Option<String>,
+}
+
 fn repo_ui(
     ui: &mut egui::Ui,
     view: &mut RepoView,
     terms: Option<&mut TermSet>,
-    busy: bool,
-    crumb: Option<(String, Selection)>,
+    context: RepoContext,
     acts: &mut Vec<Action>,
 ) {
+    let RepoContext { busy, crumb, project: owner, working } = context;
     let path = view.path.clone();
     egui::TopBottomPanel::top("repo_header").show_inside(ui, |ui| {
         if let Some((project, sel)) = crumb {
@@ -1934,7 +2373,7 @@ fn repo_ui(
         ui.horizontal(|ui| {
             ui.heading(repo_name(&path));
             if let Some(s) = &view.status {
-                ui.label(RichText::new(&s.branch).monospace().color(pal().green).strong());
+                ui.label(RichText::new(s.working_on()).monospace().color(pal().green).strong());
                 if let Some(up) = &s.upstream {
                     ui.weak(format!("→ {up}  ↑{} ↓{}", s.ahead, s.behind));
                 } else {
@@ -1961,6 +2400,15 @@ fn repo_ui(
                     acts.push(Action::Remote(path.clone(), op));
                 }
             }
+            let branch = view.status.as_ref().map(|s| s.branch.as_str()).unwrap_or_default();
+            // The working branch is shared, so it is never offered for rewriting.
+            if let Some(up) = view.force_push.as_ref().filter(|_| working.as_deref() != Some(branch)) {
+                let hint = format!("The branch was rewritten since it was pushed: replace {}", up.label);
+                if ui.add_enabled(!busy, egui::Button::new("Force push…")).on_hover_text(hint).clicked() {
+                    let push = ForcePush { path: path.clone(), branch: branch.to_string(), upstream: up.clone() };
+                    acts.push(Action::AskForcePush(vec![push]));
+                }
+            }
             if ui.add_enabled(!busy, egui::Button::new("Stash")).on_hover_text("Stash all changes, including untracked files").clicked() {
                 acts.push(Action::StashPush);
             }
@@ -1973,6 +2421,17 @@ fn repo_ui(
                 .clicked()
             {
                 acts.push(Action::OpenWorktree { project: None, repo: Some(path.clone()) });
+            }
+            if view.status.as_ref().is_some_and(|s| s.main_checkout.is_some()) {
+                ui.menu_button("Worktree", |ui| {
+                    for op in ALL_OPS {
+                        if ui.button(format!("{}…", op.label())).on_hover_text(op.hint()).clicked() {
+                            let (title, trees) = (repo_name(&path), vec![path.clone()]);
+                            acts.push(Action::OpenTreeOp { op, title, project: owner, trees });
+                            ui.close_menu();
+                        }
+                    }
+                });
             }
             ui.separator();
             let changes = view.status.as_ref().map_or(0, |s| s.files.len());
@@ -1988,6 +2447,9 @@ fn repo_ui(
             };
             ui.selectable_value(&mut view.tab, Tab::Terminal, label);
         });
+        if let Some(s) = &view.status {
+            unfinished_banner(ui, s, busy, acts);
+        }
         ui.add_space(2.0);
     });
     match view.tab {
@@ -1996,6 +2458,45 @@ fn repo_ui(
         Tab::Branches => branches_ui(ui, view, busy, acts),
         Tab::Terminal => terminal_tab_ui(ui, &path, terms, acts),
     }
+}
+
+/// Explains an operation that stopped on a conflict, with buttons to finish or abort it.
+fn unfinished_banner(ui: &mut egui::Ui, status: &RepoStatus, busy: bool, acts: &mut Vec<Action>) {
+    let Some(u) = &status.unfinished else { return };
+    let (kind, conflicts) = (u.kind, status.conflict_count());
+    let what = kind.label().to_lowercase();
+    let on = u.branch.as_ref().map(|b| format!(" of {b}")).unwrap_or_default();
+    let next = match conflicts {
+        _ if !kind.can_resume() => "Finish or abort it in the terminal.".to_string(),
+        0 => "No conflicts are left.".to_string(),
+        n => format!("{n} file(s) in conflict: fix them, stage them in Changes, then continue."),
+    };
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(pal().red.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0_f32, pal().red.gamma_multiply(0.4)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}{on} stopped.", kind.label())).color(pal().red).strong());
+                ui.label(next);
+                if !kind.can_resume() {
+                    return;
+                }
+                let go = ui.add_enabled(!busy && conflicts == 0, egui::Button::new(format!("Continue {what}")));
+                if go.on_disabled_hover_text("Resolve and stage the conflicts first").clicked() {
+                    acts.push(Action::ContinueOp(kind));
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Abort…")).clicked() {
+                    let message = format!(
+                        "Abort the {what}{on}?\nThe branch goes back to how it was before, and conflicts resolved so far are lost."
+                    );
+                    let spec = ConfirmSpec::danger(format!("Abort {what}"), message, format!("Abort {what}"));
+                    acts.push(Action::Confirm(spec, Box::new(Action::AbortOp(kind))));
+                }
+            });
+        });
 }
 
 fn terminal_tab_ui(ui: &mut egui::Ui, path: &Path, terms: Option<&mut TermSet>, acts: &mut Vec<Action>) {
@@ -2573,4 +3074,182 @@ fn open_folder(path: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     let program = "xdg-open";
     let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::testing::*;
+    use egui::accesskit::Role;
+    use egui::{pos2, Event, PointerButton, Pos2, Rect};
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    /// Runs the app without a window, finding buttons by their accessible label.
+    struct Driver {
+        app: AgencyApp,
+        ctx: egui::Context,
+        frame: eframe::Frame,
+        /// Label, position and whether it is enabled, of every button on screen.
+        buttons: Vec<(String, Pos2, bool)>,
+    }
+
+    impl Driver {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let app = AgencyApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            Self { app, ctx, frame: eframe::Frame::_new_kittest(), buttons: Vec::new() }
+        }
+
+        fn step(&mut self, events: Vec<Event>) {
+            let screen_rect = Some(Rect::from_min_max(Pos2::ZERO, pos2(1400.0, 900.0)));
+            let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            let out = self.ctx.run(input, |ctx| eframe::App::update(app, ctx, frame));
+            let Some(update) = out.platform_output.accesskit_update else { return };
+            self.buttons.clear();
+            for (_, node) in update.nodes {
+                if !matches!(node.role(), Role::Button | Role::CheckBox | Role::Link) {
+                    continue;
+                }
+                let (Some(label), Some(b)) = (node.label(), node.bounds()) else { continue };
+                let center = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                self.buttons.push((label.to_string(), center, !node.is_disabled()));
+            }
+        }
+
+        /// Draws frames until `done`, giving background work time to finish.
+        fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let start = Instant::now();
+            loop {
+                self.step(Vec::new());
+                if done(self) {
+                    return;
+                }
+                let labels: Vec<_> = self.buttons.iter().map(|b| &b.0).collect();
+                assert!(start.elapsed() < Duration::from_secs(60), "timed out waiting for {what}; on screen: {labels:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn enabled(&self, label: &str) -> bool {
+            self.buttons.iter().any(|(l, _, on)| l == label && *on)
+        }
+
+        /// Waits for an enabled button and clicks it.
+        fn click(&mut self, label: &str) {
+            self.wait(label, |d| d.enabled(label));
+            // Let windows that size themselves over a few frames settle first.
+            for _ in 0..3 {
+                self.step(Vec::new());
+            }
+            let pos = self.buttons.iter().rev().find(|(l, _, on)| l == label && *on).expect("still there").1;
+            let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.step(vec![Event::PointerMoved(pos)]);
+            self.step(vec![press(true)]);
+            self.step(vec![press(false)]);
+        }
+
+        fn idle(&self) -> bool {
+            self.app.running.values().all(|n| *n == 0)
+        }
+
+        fn phase(&self) -> Option<Phase> {
+            self.app.tree_dialog.as_ref().map(|d| d.phase)
+        }
+    }
+
+    /// One branch across two repositories, from New worktree to Remove, by clicking.
+    #[test]
+    fn worktrees_from_create_to_remove() {
+        let ws = temp_dir("app-cycle");
+        // Keeps this away from the real workspace. No other test opens the app's own files.
+        std::env::set_var("AGENCY_DESKTOP_DATA", ws.join("data"));
+        let (api, shop) = (seeded_repo(&ws, "api"), seeded_repo(&ws, "shop"));
+        let bare = add_remote(&api);
+
+        let mut d = Driver::new();
+        d.app.store.projects.push(Project::new("Shop".into()));
+        d.app.add_repos(vec![api.clone(), shop.clone()], Some(0));
+        d.app.select(Selection::Project(0));
+        d.wait("summaries", |d| d.app.summaries.len() == 2);
+
+        // The working branch is suggested from the repositories.
+        d.click("Change…");
+        assert_eq!(d.app.working_branch, Some((0, "main".to_string())));
+        d.click("Save");
+        d.wait("the working branch", |d| d.app.store.projects[0].working_branch.as_deref() == Some("main"));
+
+        d.app.handle(Action::OpenWorktree { project: Some(0), repo: None });
+        d.step(Vec::new());
+        d.step(vec![Event::Text("login".into())]);
+        d.click("Create");
+        d.wait("the new project", |d| d.app.store.projects.len() == 2 && d.idle());
+        let p = &d.app.store.projects[1];
+        assert_eq!((p.name.as_str(), p.repos.len(), p.working_branch.as_deref()), ("Shop – login", 2, None));
+        assert_eq!(d.app.store.working_branch_for(Some(1)).as_deref(), Some("main"));
+        let (api_tree, shop_tree) = (p.repos[0].clone(), p.repos[1].clone());
+        assert!(shop_tree.ends_with(Path::new("z-work-trees").join("login").join("shop")), "{shop_tree:?}");
+
+        // Work in both: api was already pushed and is behind, shop will conflict.
+        commit_file(&api_tree, "api.txt", "1\n", "api work");
+        git::push(&api_tree).unwrap();
+        commit_file(&api, "other.txt", "o\n", "other api work");
+        fs::write(shop_tree.join("a.txt"), "login\n").unwrap();
+        commit_file(&shop, "a.txt", "main\n", "main work");
+
+        d.click("Sync…");
+        d.click("Sync 2 worktrees");
+        d.wait("the sync", |d| d.phase() == Some(Phase::Done));
+        let rows = &d.app.tree_dialog.as_ref().unwrap().rows;
+        assert!(rows[0].outcome.as_ref().unwrap().result.is_ok());
+        assert_eq!(rows[1].outcome.as_ref().unwrap().stopped_in.as_deref(), Some(shop_tree.as_path()));
+        assert!(d.app.toasts.texts().contains(&"Synced 1 of 2 worktrees"));
+
+        d.click("Force push…");
+        d.click("Force push");
+        d.wait("the push", |d| d.idle() && git::commit_of(&bare, "login") == git::commit_of(&api_tree, "HEAD"));
+        assert!(!d.enabled("Force push…"), "offered once");
+
+        // Resolve the conflict on the repository page.
+        d.click("Resolve");
+        assert!(d.app.tree_dialog.is_none());
+        d.wait("the banner", |d| d.enabled("Abort…"));
+        assert!(!d.enabled("Continue rebase"));
+        fs::write(shop_tree.join("a.txt"), "both\n").unwrap();
+        d.click("Stage all");
+        d.click("Continue rebase");
+        d.wait("the rebase", |d| {
+            let status = d.app.repo_view.as_ref().and_then(|v| v.status.as_ref());
+            d.idle() && status.is_some_and(|s| s.unfinished.is_none() && s.branch == "login")
+        });
+
+        // The Graph has both worktrees on one node, compared with the working branch.
+        d.app.select(Selection::Graph(0));
+        d.wait("the graph", |d| d.app.graph_view.as_ref().is_some_and(|v| !v.loading));
+
+        d.app.select(Selection::Project(1));
+        d.click("Merge…");
+        d.click("Merge 2 worktrees");
+        d.wait("the merge", |d| d.phase() == Some(Phase::Done));
+        assert_eq!(fs::read_to_string(shop.join("a.txt")).unwrap(), "both\n");
+        assert!(api.join("api.txt").exists());
+
+        d.click("Remove 2 merged worktrees…");
+        d.click("Remove 2 worktrees");
+        d.wait("the removal", |d| d.phase() == Some(Phase::Done) && d.idle());
+        assert!(!ws.join("z-work-trees").join("login").exists());
+        for repo in [&api, &shop] {
+            assert_eq!(git::local_branches(repo).unwrap(), ["main"]);
+        }
+        assert_eq!(d.app.store.repos, [api, shop]);
+        assert_eq!(d.app.store.projects.len(), 2, "the emptied project may have a board, so it stays");
+        assert!(d.app.store.projects[1].repos.is_empty());
+        d.click("Close");
+        assert!(d.app.tree_dialog.is_none());
+        assert!(Store::file().unwrap().starts_with(&ws));
+        drop(d);
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

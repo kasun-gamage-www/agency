@@ -3,6 +3,7 @@
 //! The dialog here only collects a `WorktreeRequest`; `app.rs` runs it on a background
 //! thread and reports each repository to the Activity panel on its own.
 
+use crate::git;
 use crate::theme::palette as pal;
 use eframe::egui::{self, RichText, TextStyle};
 use std::path::{Path, PathBuf};
@@ -89,6 +90,65 @@ pub fn destination(repo: &Path, location: &str, folder: &str) -> PathBuf {
     base.join(folder).join(repo_name(repo))
 }
 
+/// What the dialog shows about a repository, read from git in the background.
+#[derive(Clone, Debug, Default)]
+pub struct RepoInfo {
+    /// Branch checked out now, where new branches start by default; `None` when detached.
+    pub current: Option<String>,
+    pub branches: Vec<String>,
+}
+
+/// Reads every repository at once. Blocking.
+pub fn load_info(repos: &[PathBuf]) -> Vec<(PathBuf, RepoInfo)> {
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = repos
+            .iter()
+            .map(|r| {
+                s.spawn(move || {
+                    let branches = git::local_branches(r).unwrap_or_default();
+                    (r.clone(), RepoInfo { current: git::head_branch(r), branches })
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+    })
+}
+
+/// A repository offered in the dialog.
+#[derive(Clone, Debug)]
+pub struct RepoChoice {
+    pub path: PathBuf,
+    pub on: bool,
+    /// Included in every new worktree of the project.
+    pub always: bool,
+    pub info: Option<RepoInfo>,
+    /// Something is already at the destination.
+    taken: bool,
+}
+
+impl RepoChoice {
+    /// Why `branch` can't be created here, as far as is known.
+    fn blocked(&self, branch: &str) -> Option<String> {
+        if branch.is_empty() {
+            return None;
+        }
+        if self.taken {
+            return Some("folder already exists".into());
+        }
+        // Git stores `a/b` in a folder `a`, so it can't exist beside a branch `a`.
+        let clash = |b: &&String| {
+            b.as_str() == branch
+                || b.strip_prefix(branch).is_some_and(|r| r.starts_with('/'))
+                || branch.strip_prefix(b.as_str()).is_some_and(|r| r.starts_with('/'))
+        };
+        self.info.as_ref()?.branches.iter().find(clash).map(|b| format!("branch {b} already exists"))
+    }
+
+    fn included(&self, branch: &str) -> bool {
+        (self.on || self.always) && self.blocked(branch).is_none()
+    }
+}
+
 /// Everything needed to create the worktrees, as confirmed in the dialog.
 #[derive(Clone, Debug)]
 pub struct WorktreeRequest {
@@ -120,6 +180,8 @@ pub enum WorktreeAction {
     Browse,
     /// Make this location the default for every project.
     SaveDefault(String),
+    /// Include a repository in every new worktree of the project, or stop doing so.
+    SetAlways(PathBuf, bool),
     Close,
 }
 
@@ -128,29 +190,67 @@ pub struct WorktreeDialog {
     pub project: Option<usize>,
     /// Project or repository name: shown in the title and the start of the new project's name.
     pub base_name: String,
-    /// Candidate repositories and whether each is ticked.
-    pub repos: Vec<(PathBuf, bool)>,
+    /// Candidate repositories.
+    pub repos: Vec<RepoChoice>,
+    /// The project's working branch, offered as the start point.
+    pub working_branch: Option<String>,
     pub name: String,
     pub start_point: String,
     pub fetch_first: bool,
     pub location: String,
     pub add_project: bool,
     focused: bool,
+    /// The name and location the `taken` flags were worked out for.
+    checked: Option<(String, String)>,
 }
 
 impl WorktreeDialog {
-    pub fn new(project: Option<usize>, base_name: String, repos: Vec<PathBuf>, location: String) -> Self {
+    /// Everything starts ticked, unless some repositories are marked "always": then the
+    /// others are left for the user to add.
+    pub fn new(project: Option<usize>, base_name: String, repos: Vec<PathBuf>, always: &[PathBuf], location: String) -> Self {
+        let any_always = repos.iter().any(|r| always.contains(r));
+        let choice = |path: PathBuf| {
+            let always = always.contains(&path);
+            RepoChoice { path, on: always || !any_always, always, info: None, taken: false }
+        };
         Self {
             project,
             base_name,
-            repos: repos.into_iter().map(|r| (r, true)).collect(),
+            repos: repos.into_iter().map(choice).collect(),
+            working_branch: None,
             name: String::new(),
             start_point: String::new(),
             fetch_first: false,
             location,
             add_project: true,
             focused: false,
+            checked: None,
         }
+    }
+
+    pub fn set_info(&mut self, infos: Vec<(PathBuf, RepoInfo)>) {
+        for (path, info) in infos {
+            if let Some(r) = self.repos.iter_mut().find(|r| r.path == path) {
+                r.info = Some(info);
+            }
+        }
+    }
+
+    /// Looks for existing destinations, once per name and location rather than every frame.
+    fn check_destinations(&mut self) {
+        let key = (self.name.trim().to_string(), self.location.trim().to_string());
+        if self.checked.as_ref() == Some(&key) {
+            return;
+        }
+        let folder = folder_name(&key.0);
+        let location = if key.1.is_empty() { DEFAULT_LOCATION } else { &key.1 };
+        for r in &mut self.repos {
+            // Git accepts an existing folder as long as it is empty.
+            r.taken = folder.as_ref().is_some_and(|f| {
+                std::fs::read_dir(destination(&r.path, location, f)).is_ok_and(|mut entries| entries.next().is_some())
+            });
+        }
+        self.checked = Some(key);
     }
 
     /// `<project> – <name>`: the project the new worktrees are grouped into.
@@ -165,7 +265,7 @@ impl WorktreeDialog {
             return None;
         }
         let folder = folder_name(&branch)?;
-        let repos: Vec<PathBuf> = self.repos.iter().filter(|(_, on)| *on).map(|(r, _)| r.clone()).collect();
+        let repos: Vec<PathBuf> = self.repos.iter().filter(|r| r.included(&branch)).map(|r| r.path.clone()).collect();
         if repos.is_empty() {
             return None;
         }
@@ -192,6 +292,7 @@ impl WorktreeDialog {
 pub fn dialog_ui(ctx: &egui::Context, dlg: &mut WorktreeDialog, acts: &mut Vec<WorktreeAction>) {
     let mut open = true;
     let (mut create, mut cancel, mut enter) = (false, false, false);
+    dlg.check_destinations();
     egui::Window::new(format!("New worktree in \"{}\"", dlg.base_name))
         .id(egui::Id::new("worktree_dialog"))
         .open(&mut open)
@@ -233,12 +334,19 @@ pub fn dialog_ui(ctx: &egui::Context, dlg: &mut WorktreeDialog, acts: &mut Vec<W
                 ui.end_row();
 
                 ui.label("Start point");
-                ui.add(
-                    egui::TextEdit::singleline(&mut dlg.start_point)
-                        .font(TextStyle::Monospace)
-                        .desired_width(360.0)
-                        .hint_text("branch, tag or commit – blank uses each repository's current HEAD"),
-                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.start_point)
+                            .font(TextStyle::Monospace)
+                            .desired_width(360.0)
+                            .hint_text("branch, tag or commit; blank = current HEAD"),
+                    );
+                    if let Some(b) = dlg.working_branch.as_ref().filter(|b| **b != dlg.start_point.trim()) {
+                        if ui.button(format!("Use {b}")).on_hover_text("Start from the project's working branch").clicked() {
+                            dlg.start_point = b.clone();
+                        }
+                    }
+                });
                 ui.end_row();
 
                 ui.label("");
@@ -281,25 +389,54 @@ pub fn dialog_ui(ctx: &egui::Context, dlg: &mut WorktreeDialog, acts: &mut Vec<W
                 ui.horizontal(|ui| {
                     ui.strong("Repositories");
                     if ui.small_button("All").clicked() {
-                        dlg.repos.iter_mut().for_each(|r| r.1 = true);
+                        dlg.repos.iter_mut().for_each(|r| r.on = true);
                     }
                     if ui.small_button("None").clicked() {
-                        dlg.repos.iter_mut().for_each(|r| r.1 = false);
+                        dlg.repos.iter_mut().for_each(|r| r.on = false);
                     }
                 });
+                let in_project = dlg.project.is_some();
+                let from_head = dlg.start_point.trim().is_empty();
+                let working = dlg.working_branch.as_deref().filter(|_| from_head);
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for (repo, on) in &mut dlg.repos {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(on, repo_name(repo));
-                            path_hint(ui, &destination(repo, &location, &preview));
-                        });
-                    }
+                    egui::Grid::new("worktree_repos").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+                        for r in &mut dlg.repos {
+                            let blocked = r.blocked(&name);
+                            let mut on = r.included(&name);
+                            let tick = egui::Checkbox::new(&mut on, repo_name(&r.path));
+                            if ui.add_enabled(blocked.is_none() && !r.always, tick).changed() {
+                                r.on = on;
+                            }
+                            current_branch(ui, r.info.as_ref(), working);
+                            if in_project {
+                                let hint = "Include this repository in every new worktree of the project";
+                                if ui.toggle_value(&mut r.always, RichText::new("always").small()).on_hover_text(hint).changed() {
+                                    r.on = true;
+                                    acts.push(WorktreeAction::SetAlways(r.path.clone(), r.always));
+                                }
+                            } else {
+                                ui.label("");
+                            }
+                            match blocked {
+                                Some(why) => {
+                                    ui.label(RichText::new(why).color(pal().yellow).small());
+                                }
+                                None => path_hint(ui, &destination(&r.path, &location, &preview)),
+                            }
+                            ui.end_row();
+                        }
+                    });
                 });
-            } else if let Some((repo, _)) = dlg.repos.first() {
+            } else if let Some(r) = dlg.repos.first() {
                 ui.horizontal(|ui| {
                     ui.strong("Repository");
-                    ui.label(repo_name(repo));
-                    path_hint(ui, &destination(repo, &location, &preview));
+                    ui.label(repo_name(&r.path));
+                    match r.blocked(&name) {
+                        Some(why) => {
+                            ui.label(RichText::new(why).color(pal().yellow).small());
+                        }
+                        None => path_hint(ui, &destination(&r.path, &location, &preview)),
+                    }
                 });
             }
 
@@ -308,7 +445,7 @@ pub fn dialog_ui(ctx: &egui::Context, dlg: &mut WorktreeDialog, acts: &mut Vec<W
             ui.checkbox(&mut dlg.add_project, add_label);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let valid = name_error.is_none() && folder.is_some() && dlg.repos.iter().any(|(_, on)| *on);
+                let valid = name_error.is_none() && folder.is_some() && dlg.repos.iter().any(|r| r.included(&name));
                 create = (ui.add_enabled(valid, egui::Button::new("Create")).clicked() || enter) && valid;
                 cancel = ui.button("Cancel").clicked();
             });
@@ -321,6 +458,23 @@ pub fn dialog_ui(ctx: &egui::Context, dlg: &mut WorktreeDialog, acts: &mut Vec<W
     if cancel || !open {
         acts.push(WorktreeAction::Close);
     }
+}
+
+/// The branch a repository is on, which its new branch starts from; it stands out when
+/// that isn't the `working` branch.
+fn current_branch(ui: &mut egui::Ui, info: Option<&RepoInfo>, working: Option<&str>) {
+    let Some(info) = info else {
+        ui.weak("…");
+        return;
+    };
+    let current = info.current.as_deref().unwrap_or("detached");
+    let text = RichText::new(current).monospace().small();
+    match working {
+        Some(w) if w != current => ui
+            .label(text.color(pal().yellow))
+            .on_hover_text(format!("Not on the working branch {w}. The new branch starts from {current} unless you set a start point.")),
+        _ => ui.label(text.weak()).on_hover_text("Branch checked out now"),
+    };
 }
 
 /// The tail of a path in weak text, with the whole path on hover.
@@ -393,7 +547,10 @@ mod tests {
         };
         let (a, b) = (PathBuf::from("ws").join("a"), PathBuf::from("ws").join("b"));
         for repos in [vec![a.clone()], vec![a.clone(), b.clone()]] {
-            let mut dlg = WorktreeDialog::new(Some(0), "Shop".into(), repos, DEFAULT_LOCATION.into());
+            let mut dlg = WorktreeDialog::new(Some(0), "Shop".into(), repos, std::slice::from_ref(&b), DEFAULT_LOCATION.into());
+            dlg.working_branch = Some("v1".into());
+            let info = RepoInfo { current: Some("main".into()), branches: vec!["main".into(), "feature".into()] };
+            dlg.set_info(vec![(a.clone(), info)]);
             for name in ["", "feature/x", "bad name"] {
                 dlg.name = name.into();
                 for _ in 0..2 {
@@ -408,7 +565,7 @@ mod tests {
     #[test]
     fn request_needs_a_valid_name_and_a_ticked_repo() {
         let repos = vec![PathBuf::from("ws").join("a"), PathBuf::from("ws").join("b")];
-        let mut dlg = WorktreeDialog::new(Some(3), "Shop".into(), repos.clone(), DEFAULT_LOCATION.into());
+        let mut dlg = WorktreeDialog::new(Some(3), "Shop".into(), repos.clone(), &[], DEFAULT_LOCATION.into());
         assert!(dlg.request().is_none(), "no name yet");
         dlg.name = " feature/login ".into();
         dlg.start_point = "  ".into();
@@ -423,16 +580,48 @@ mod tests {
 
         dlg.start_point = "origin/main".into();
         dlg.location = String::new();
-        dlg.repos[0].1 = false;
+        dlg.repos[0].on = false;
         let req = dlg.request().unwrap();
         assert_eq!(req.start_point.as_deref(), Some("origin/main"));
         assert_eq!(req.location, DEFAULT_LOCATION, "blank location means the default");
         assert_eq!(req.repos, vec![repos[1].clone()]);
 
-        dlg.repos[1].1 = false;
+        dlg.repos[1].on = false;
         assert!(dlg.request().is_none(), "nothing ticked");
-        dlg.repos[1].1 = true;
+        dlg.repos[1].on = true;
         dlg.name = "bad name".into();
         assert!(dlg.request().is_none(), "invalid branch name");
+    }
+
+    #[test]
+    fn always_repositories_and_known_clashes_decide_what_is_included() {
+        let ws = git::testing::temp_dir("wt-dialog");
+        let repos = ["a", "b", "c"].map(|n| ws.join(n)).to_vec();
+        let mut dlg = WorktreeDialog::new(Some(0), "Shop".into(), repos.clone(), &repos[..1], DEFAULT_LOCATION.into());
+        dlg.name = "login".into();
+        assert_eq!(dlg.request().unwrap().repos, [repos[0].clone()], "only the always one starts ticked");
+        dlg.repos[0].on = false;
+        dlg.repos[1].on = true;
+        assert_eq!(dlg.request().unwrap().repos, repos[..2], "always wins over an unticked box");
+
+        let on = |branches: &[&str]| RepoInfo { current: None, branches: branches.iter().map(|b| b.to_string()).collect() };
+        dlg.set_info(vec![(repos[0].clone(), on(&["main", "login"])), (repos[1].clone(), on(&["log", "login-2"]))]);
+        assert_eq!(dlg.request().unwrap().repos, [repos[1].clone()], "the branch exists in a");
+        dlg.name = "login/x".into();
+        assert!(dlg.repos[0].blocked("login/x").unwrap().contains("branch login "), "login is in the way of login/x");
+        dlg.set_info(vec![(repos[1].clone(), on(&["login/x/y"]))]);
+        assert!(dlg.request().is_none());
+
+        // A folder that is in use blocks the repository; an empty one does not.
+        dlg.name = "taken".into();
+        let dest = destination(&repos[1], DEFAULT_LOCATION, "taken");
+        std::fs::create_dir_all(&dest).unwrap();
+        dlg.check_destinations();
+        assert_eq!(dlg.request().unwrap().repos, repos[..2]);
+        std::fs::write(dest.join("file"), "x").unwrap();
+        dlg.checked = None;
+        dlg.check_destinations();
+        assert_eq!(dlg.request().unwrap().repos, repos[..1]);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

@@ -58,12 +58,74 @@ pub struct RepoStatus {
     pub ahead: u32,
     pub behind: u32,
     pub files: Vec<FileStatus>,
+    /// A rebase, merge or similar that stopped halfway, usually on a conflict.
+    pub unfinished: Option<Unfinished>,
+    /// For a linked worktree, the repository's own checkout; `None` when this is it.
+    pub main_checkout: Option<PathBuf>,
 }
 
 impl RepoStatus {
     pub fn staged_count(&self) -> usize {
         self.files.iter().filter(|f| f.has_staged()).count()
     }
+
+    pub fn conflict_count(&self) -> usize {
+        self.files.iter().filter(|f| f.conflicted).count()
+    }
+
+    /// The branch being worked on: during a rebase HEAD is detached, but the branch is known.
+    pub fn working_on(&self) -> &str {
+        self.unfinished.as_ref().and_then(|u| u.branch.as_deref()).unwrap_or(&self.branch)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OpKind {
+    Rebase,
+    Merge,
+    CherryPick,
+    Revert,
+    /// Something else, such as `git am`; it has to be finished in a terminal.
+    Other,
+}
+
+impl OpKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            OpKind::Rebase => "Rebase",
+            OpKind::Merge => "Merge",
+            OpKind::CherryPick => "Cherry-pick",
+            OpKind::Revert => "Revert",
+            OpKind::Other => "Git operation",
+        }
+    }
+
+    /// A short tag for a checkout where this stopped halfway.
+    pub fn stopped(self) -> String {
+        format!("{} stopped", self.label().to_lowercase())
+    }
+
+    fn command(self) -> Option<&'static str> {
+        match self {
+            OpKind::Rebase => Some("rebase"),
+            OpKind::Merge => Some("merge"),
+            OpKind::CherryPick => Some("cherry-pick"),
+            OpKind::Revert => Some("revert"),
+            OpKind::Other => None,
+        }
+    }
+
+    pub fn can_resume(self) -> bool {
+        self.command().is_some()
+    }
+}
+
+/// A git operation waiting to be continued or aborted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unfinished {
+    pub kind: OpKind,
+    /// The branch being rebased.
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,7 +151,10 @@ fn command(repo: &Path) -> Command {
     cmd.arg("-C")
         .arg(repo)
         .args(["-c", "color.ui=false", "-c", "core.quotepath=false"])
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // There is no terminal to edit in: `:` makes git keep the message it prepared, instead
+        // of waiting for the user's own editor (such as `code --wait`).
+        .env("GIT_EDITOR", ":");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -99,14 +164,20 @@ fn command(repo: &Path) -> Command {
     cmd
 }
 
-fn exec<S: AsRef<std::ffi::OsStr>>(repo: &Path, args: &[S]) -> Result<(String, String), String> {
+/// Runs git and returns its exit code, stdout and stderr, whatever the exit code is.
+fn exec_raw<S: AsRef<std::ffi::OsStr>>(repo: &Path, args: &[S]) -> Result<(Option<i32>, String, String), String> {
     let out = command(repo)
         .args(args)
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if out.status.success() {
+    Ok((out.status.code(), stdout, stderr))
+}
+
+fn exec<S: AsRef<std::ffi::OsStr>>(repo: &Path, args: &[S]) -> Result<(String, String), String> {
+    let (code, stdout, stderr) = exec_raw(repo, args)?;
+    if code == Some(0) {
         Ok((stdout, stderr))
     } else {
         let msg = if stderr.trim().is_empty() { stdout } else { stderr };
@@ -143,6 +214,62 @@ pub fn repo_name(path: &Path) -> String {
 
 pub fn version() -> Option<String> {
     run(Path::new("."), &["--version"]).ok().map(|s| s.trim().to_string())
+}
+
+/// The git directory of the working tree at `root`; a linked worktree has its own. Reads
+/// `.git` directly, so checking many repositories starts no extra processes.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    Some(root.join(text.strip_prefix("gitdir:")?.trim()))
+}
+
+/// For a linked worktree, the repository's own checkout; `None` for that checkout itself.
+pub fn main_checkout(root: &Path) -> Option<PathBuf> {
+    let dir = git_dir(root)?;
+    // Only linked worktrees have this file; a submodule's `.git` is a file too, but has none.
+    let common = std::fs::read_to_string(dir.join("commondir")).ok()?;
+    let mut path = PathBuf::new();
+    for part in dir.join(common.trim()).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => path.push(other),
+        }
+    }
+    if path.file_name().is_some_and(|n| n == ".git") {
+        return path.parent().map(Path::to_path_buf);
+    }
+    worktrees(root).ok()?.into_iter().next().map(|t| t.path)
+}
+
+/// The operation that stopped halfway in the working tree at `root`, if any. A rebase is
+/// checked first because it can leave the files of the others behind while it runs.
+pub fn unfinished(root: &Path) -> Option<Unfinished> {
+    let dir = git_dir(root)?;
+    for state in ["rebase-merge", "rebase-apply"].map(|n| dir.join(n)) {
+        if state.is_dir() {
+            let head = std::fs::read_to_string(state.join("head-name")).unwrap_or_default();
+            let branch = head.trim().strip_prefix("refs/heads/").map(str::to_string);
+            let kind = if state.join("applying").exists() { OpKind::Other } else { OpKind::Rebase };
+            return Some(Unfinished { kind, branch });
+        }
+    }
+    let kind = [
+        ("MERGE_HEAD", OpKind::Merge),
+        ("CHERRY_PICK_HEAD", OpKind::CherryPick),
+        ("REVERT_HEAD", OpKind::Revert),
+        ("sequencer", OpKind::Other),
+    ]
+    .into_iter()
+    .find(|(name, _)| dir.join(name).exists())?
+    .1;
+    Some(Unfinished { kind, branch: None })
 }
 
 /// Resolves any path inside a working tree to the repository's top-level directory.
@@ -302,6 +429,8 @@ pub fn status(repo: &Path) -> Result<RepoStatus, String> {
             _ => {}
         }
     }
+    st.unfinished = unfinished(repo);
+    st.main_checkout = main_checkout(repo);
     Ok(st)
 }
 
@@ -435,6 +564,159 @@ pub fn merge(repo: &Path, branch: &str) -> Result<String, String> {
     run_op(repo, &["merge", "--no-edit", branch])
 }
 
+/// Finishes a stopped operation once its conflicts are resolved and staged. Git keeps the
+/// commit message it prepared.
+pub fn continue_op(repo: &Path, kind: OpKind) -> Result<String, String> {
+    let cmd = kind.command().ok_or("finish this operation in a terminal")?;
+    run_op(repo, &[cmd, "--continue"]).map(|out| without_progress(&out))
+}
+
+/// Gives up on a stopped operation, going back to where the branch was before it.
+pub fn abort_op(repo: &Path, kind: OpKind) -> Result<String, String> {
+    let cmd = kind.command().ok_or("abort this operation in a terminal")?;
+    run_op(repo, &[cmd, "--abort"])
+}
+
+/// The branch checked out in `repo`, or `None` when HEAD is detached.
+pub fn head_branch(repo: &Path) -> Option<String> {
+    let out = run(repo, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    out.trim().strip_prefix("refs/heads/").map(str::to_string)
+}
+
+/// The commit `rev` names, or `None` if it doesn't exist.
+pub fn commit_of(repo: &Path, rev: &str) -> Option<String> {
+    let rev = format!("{rev}^{{commit}}");
+    run(repo, &["rev-parse", "--verify", "--quiet", &rev]).ok().map(|s| s.trim().to_string())
+}
+
+/// `name` as an unambiguous revision: the local branch when there is one, else anything
+/// git can resolve (a tag, a commit, `origin/main`).
+pub fn resolve_base(repo: &Path, name: &str) -> Option<String> {
+    let local = format!("refs/heads/{name}");
+    if commit_of(repo, &local).is_some() {
+        return Some(local);
+    }
+    commit_of(repo, name).map(|_| name.to_string())
+}
+
+pub fn local_branches(repo: &Path) -> Result<Vec<String>, String> {
+    let out = run(repo, &["for-each-ref", "--format=%(refname)", "refs/heads"])?;
+    Ok(out.lines().filter_map(|l| l.trim().strip_prefix("refs/heads/")).map(str::to_string).collect())
+}
+
+/// Subjects of the commits on HEAD or `base` whose message contains `text`.
+pub fn subjects_containing(repo: &Path, text: &str, base: &str) -> Result<Vec<String>, String> {
+    let grep = format!("--grep={text}");
+    let out = run(repo, &["log", "--format=%s", "--fixed-strings", &grep, "HEAD", base, "--"])?;
+    Ok(out.lines().map(str::to_string).collect())
+}
+
+pub fn has_staged_changes(repo: &Path) -> Result<bool, String> {
+    match exec_raw(repo, &["diff", "--cached", "--quiet"])? {
+        (Some(0), ..) => Ok(false),
+        (Some(1), ..) => Ok(true),
+        (_, _, err) => Err(err.trim().to_string()),
+    }
+}
+
+/// Whether every commit of `rev` is also on `of`.
+pub fn is_ancestor(repo: &Path, rev: &str, of: &str) -> Result<bool, String> {
+    match exec_raw(repo, &["merge-base", "--is-ancestor", rev, of])? {
+        (Some(0), ..) => Ok(true),
+        (Some(1), ..) => Ok(false),
+        (_, _, err) => Err(err.trim().to_string()),
+    }
+}
+
+/// The files that would conflict if `source` were merged into `target`, worked out without
+/// touching any checkout. `None` when git can't tell (it needs git 2.38 or newer).
+pub fn predict_conflicts(repo: &Path, target: &str, source: &str) -> Option<Vec<String>> {
+    let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", target, source];
+    match exec_raw(repo, &args).ok()? {
+        (Some(0), ..) => Some(Vec::new()),
+        // The merged tree's id comes first, then the conflicted files.
+        (Some(1), out, _) => Some(out.split('\0').skip(1).filter(|f| !f.is_empty()).map(str::to_string).collect()),
+        _ => None,
+    }
+}
+
+pub fn rebase(repo: &Path, base: &str) -> Result<String, String> {
+    run_op(repo, &["rebase", base]).map(|out| without_progress(&out)).map_err(|e| without_progress(&e))
+}
+
+/// Checks out an existing local branch, never creating one from a remote.
+pub fn switch(repo: &Path, branch: &str) -> Result<String, String> {
+    run_op(repo, &["switch", "--no-guess", branch])
+}
+
+/// Drops the "Rebasing (1/3)" progress that git overwrites with carriage returns.
+fn without_progress(text: &str) -> String {
+    let lines = text.lines().map(|l| l.rsplit('\r').next().unwrap_or(l).trim_end());
+    lines.filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// Where a branch was last pushed to, and the commit it had there as far as we know.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upstream {
+    pub remote: String,
+    /// The branch's full name on the remote, `refs/heads/…`.
+    pub remote_ref: String,
+    pub commit: String,
+    /// Short name for display, such as `origin/login`.
+    pub label: String,
+}
+
+pub fn upstream_of(repo: &Path, branch: &str) -> Option<Upstream> {
+    let format = "--format=%(upstream:remotename)%1f%(upstream:remoteref)%1f%(upstream)%1f%(upstream:short)";
+    let out = run(repo, &["for-each-ref", format, &format!("refs/heads/{branch}")]).ok()?;
+    let f: Vec<&str> = out.trim().split(FIELD).collect();
+    let [remote, remote_ref, tracking, label] = f[..] else { return None };
+    // "." is an upstream inside this repository, which nothing is pushed to.
+    if remote.is_empty() || remote == "." || remote_ref.is_empty() {
+        return None;
+    }
+    let commit = commit_of(repo, tracking)?;
+    Some(Upstream { remote: remote.into(), remote_ref: remote_ref.into(), commit, label: label.into() })
+}
+
+/// The upstream a rewritten `branch` can safely replace, or `None` when a normal push will
+/// do or a forced one could lose work. Safe means it has the same name as the branch, and
+/// its commits were all on the branch here at some point, so none came from someone else.
+pub fn replaceable_upstream(repo: &Path, branch: &str) -> Option<Upstream> {
+    let up = upstream_of(repo, branch)?;
+    let local = format!("refs/heads/{branch}");
+    if up.remote_ref != local || is_ancestor(repo, &up.commit, &local).ok()? {
+        return None;
+    }
+    let reflog = run(repo, &["log", "--walk-reflogs", "-n200", "--format=%H", &local, "--"]).ok()?;
+    let mut seen: Vec<&str> = reflog.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    let mut args = vec!["rev-list", "--count", &up.commit, "--not"];
+    args.extend(&seen);
+    let foreign = run(repo, &args).ok()?;
+    (!seen.is_empty() && foreign.trim() == "0").then_some(up)
+}
+
+/// Replaces `up` with the local `branch`, unless the remote has moved on from the commit
+/// recorded in `up`.
+pub fn push_with_lease(repo: &Path, branch: &str, up: &Upstream) -> Result<String, String> {
+    let lease = format!("--force-with-lease={}:{}", up.remote_ref, up.commit);
+    let refspec = format!("refs/heads/{branch}:{}", up.remote_ref);
+    run_op(repo, &["push", &lease, &up.remote, &refspec])
+}
+
+/// Deletes a linked worktree's folder and its registration. Git refuses if it has
+/// uncommitted changes or is locked. `repo` must be another checkout of the repository.
+pub fn worktree_remove(repo: &Path, path: &Path) -> Result<String, String> {
+    run_op(repo, &[OsStr::new("worktree"), OsStr::new("remove"), path.as_os_str()])
+}
+
+/// Forgets worktrees whose folders are gone. Their branches are kept.
+pub fn worktree_prune(repo: &Path) -> Result<String, String> {
+    run_op(repo, &["worktree", "prune", "--verbose"])
+}
+
 /// Creates `branch` from `start_point` (or HEAD) and checks it out in a new working tree
 /// at `dest`. Fails if the branch exists or `dest` is a non-empty folder. `--no-track`
 /// keeps a branch cut from `origin/main` from adopting it as upstream, which would make
@@ -467,6 +749,8 @@ pub struct Worktree {
     pub locked: bool,
     /// Its folder is gone; `git worktree prune` would remove it.
     pub prunable: bool,
+    /// A bare repository, listed as the main entry but without any files checked out.
+    pub bare: bool,
 }
 
 /// Every working tree of `repo`, the main one first.
@@ -488,6 +772,7 @@ fn parse_worktrees(out: &str) -> Vec<Worktree> {
                 is_main: trees.is_empty(),
                 locked: false,
                 prunable: false,
+                bare: false,
             });
             continue;
         }
@@ -497,6 +782,7 @@ fn parse_worktrees(out: &str) -> Vec<Worktree> {
             "branch" => t.branch = Some(value.strip_prefix("refs/heads/").unwrap_or(value).to_string()),
             "locked" => t.locked = true,
             "prunable" => t.prunable = true,
+            "bare" => t.bare = true,
             _ => {}
         }
     }
@@ -574,23 +860,65 @@ fn to_lines(text: &str) -> Vec<String> {
     lines
 }
 
+/// Throwaway repositories for tests.
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use super::*;
     use std::fs;
 
-    fn scratch_repo(name: &str) -> PathBuf {
+    pub fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("agency-desktop-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An empty repository on `main` at `dir`.
+    pub fn init_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["config", "user.name", "Test User"],
             &["config", "user.email", "test@example.com"],
             &["config", "commit.gpgsign", "false"],
+            &["config", "core.autocrlf", "false"],
         ] {
-            run(&dir, args).unwrap();
+            run(dir, args).unwrap();
         }
+    }
+
+    pub fn commit_file(repo: &Path, file: &str, text: &str, message: &str) {
+        fs::write(repo.join(file), text).unwrap();
+        stage(repo, &[file.to_string()]).unwrap();
+        commit(repo, message, false).unwrap();
+    }
+
+    /// A repository named `name` in `ws` with one commit on `main`.
+    pub fn seeded_repo(ws: &Path, name: &str) -> PathBuf {
+        let repo = ws.join(name);
+        init_repo(&repo);
+        commit_file(&repo, "a.txt", "one\n", "first");
+        repo
+    }
+
+    /// Gives `repo` a new bare remote called `origin` beside it, and returns its path.
+    pub fn add_remote(repo: &Path) -> PathBuf {
+        let bare = repo.with_extension("git");
+        run(repo, &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()]).unwrap();
+        run(repo, &["remote", "add", "origin", &bare.to_string_lossy()]).unwrap();
+        bare
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use std::fs;
+
+    fn scratch_repo(name: &str) -> PathBuf {
+        let dir = temp_dir(name);
+        init_repo(&dir);
         dir
     }
 
@@ -709,6 +1037,117 @@ mod tests {
         assert!(trees[2].prunable && !trees[2].locked);
         assert!(trees[1].path.ends_with(Path::new("login").join("shop")));
         assert!(parse_worktrees("").is_empty());
+    }
+
+    #[test]
+    fn unfinished_operations_are_found_continued_and_aborted() {
+        let ws = temp_dir("unfinished");
+        let repo = seeded_repo(&ws, "shop");
+        let tree = ws.join("trees").join("shop");
+        fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        worktree_add(&repo, &tree, "feat/x", None).unwrap();
+        commit_file(&tree, "a.txt", "theirs\n", "on x");
+        commit_file(&repo, "a.txt", "ours\n", "on main");
+
+        assert_eq!(status(&repo).unwrap().main_checkout, None);
+        let st = status(&tree).unwrap();
+        assert_eq!(st.main_checkout.as_deref(), Some(repo.as_path()));
+        assert!(st.unfinished.is_none());
+
+        // Rebase: HEAD is detached, but the branch is still known.
+        assert_eq!(predict_conflicts(&repo, "main", "feat/x").unwrap(), ["a.txt"]);
+        rebase(&tree, "main").unwrap_err();
+        let st = status(&tree).unwrap();
+        assert_eq!(st.unfinished, Some(Unfinished { kind: OpKind::Rebase, branch: Some("feat/x".into()) }));
+        assert_eq!((st.working_on(), st.conflict_count()), ("feat/x", 1));
+        assert!(status(&repo).unwrap().unfinished.is_none(), "the main checkout is not affected");
+        abort_op(&tree, OpKind::Rebase).unwrap();
+        assert_eq!(status(&tree).unwrap().branch, "feat/x");
+
+        // Continue keeps the prepared message even if an editor that never returns is configured.
+        run(&repo, &["config", "core.editor", "false"]).unwrap();
+        rebase(&tree, "main").unwrap_err();
+        assert!(continue_op(&tree, OpKind::Rebase).is_err(), "conflicts are still there");
+        fs::write(tree.join("a.txt"), "both\n").unwrap();
+        stage(&tree, &["a.txt".into()]).unwrap();
+        continue_op(&tree, OpKind::Rebase).unwrap();
+        let st = status(&tree).unwrap();
+        assert!(st.unfinished.is_none() && st.branch == "feat/x");
+        assert!(is_ancestor(&tree, "main", "feat/x").unwrap());
+        assert_eq!(predict_conflicts(&repo, "main", "feat/x").unwrap(), Vec::<String>::new());
+
+        // Merge, in the main checkout.
+        commit_file(&repo, "a.txt", "ours again\n", "more on main");
+        merge(&repo, "feat/x").unwrap_err();
+        assert_eq!(status(&repo).unwrap().unfinished, Some(Unfinished { kind: OpKind::Merge, branch: None }));
+        fs::write(repo.join("a.txt"), "merged\n").unwrap();
+        stage(&repo, &["a.txt".into()]).unwrap();
+        continue_op(&repo, OpKind::Merge).unwrap();
+        assert!(status(&repo).unwrap().unfinished.is_none());
+        assert!(is_ancestor(&repo, "feat/x", "main").unwrap());
+        assert!(continue_op(&repo, OpKind::Other).is_err());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    /// Resolving a conflict to what the base already has leaves the commit empty.
+    #[test]
+    fn a_rebase_continues_past_a_commit_that_became_empty() {
+        let ws = temp_dir("empty-commit");
+        let repo = seeded_repo(&ws, "shop");
+        create_branch(&repo, "x").unwrap();
+        commit_file(&repo, "a.txt", "x\n", "on x");
+        checkout(&repo, "main").unwrap();
+        commit_file(&repo, "a.txt", "main\n", "on main");
+        checkout(&repo, "x").unwrap();
+        rebase(&repo, "main").unwrap_err();
+        fs::write(repo.join("a.txt"), "main\n").unwrap();
+        stage(&repo, &["a.txt".into()]).unwrap();
+        continue_op(&repo, OpKind::Rebase).unwrap();
+        assert_eq!(commit_of(&repo, "x"), commit_of(&repo, "main"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_rebased_branch_replaces_only_its_own_upstream() {
+        let ws = temp_dir("lease");
+        let repo = seeded_repo(&ws, "shop");
+        let bare = add_remote(&repo);
+        push(&repo).unwrap();
+        create_branch(&repo, "x").unwrap();
+        commit_file(&repo, "x.txt", "x\n", "on x");
+        assert!(replaceable_upstream(&repo, "x").is_none(), "never pushed");
+        push(&repo).unwrap();
+        assert!(replaceable_upstream(&repo, "x").is_none(), "nothing to replace");
+        checkout(&repo, "main").unwrap();
+        commit_file(&repo, "m.txt", "m\n", "on main");
+        checkout(&repo, "x").unwrap();
+        rebase(&repo, "main").unwrap();
+        let up = replaceable_upstream(&repo, "x").expect("rewritten since the push");
+        assert_eq!((up.label.as_str(), up.remote_ref.as_str()), ("origin/x", "refs/heads/x"));
+        push(&repo).unwrap_err();
+        push_with_lease(&repo, "x", &up).unwrap();
+        assert_eq!(commit_of(&bare, "x"), commit_of(&repo, "x"));
+        assert!(replaceable_upstream(&repo, "x").is_none());
+
+        // Someone else pushes to x; we rewrite it without having their commit.
+        let other = ws.join("other");
+        run(&ws, &["clone", "-q", "-b", "x", &bare.to_string_lossy(), &other.to_string_lossy()]).unwrap();
+        for (k, v) in [("user.name", "Other"), ("user.email", "other@example.com"), ("commit.gpgsign", "false")] {
+            run(&other, &["config", k, v]).unwrap();
+        }
+        run(&repo, &["commit", "-q", "--amend", "-m", "on x, reworded"]).unwrap();
+        let stale = replaceable_upstream(&repo, "x").expect("their commit is not known here yet");
+        commit_file(&other, "o.txt", "o\n", "theirs");
+        push(&other).unwrap();
+        push_with_lease(&repo, "x", &stale).unwrap_err();
+        fetch(&repo).unwrap();
+        assert!(replaceable_upstream(&repo, "x").is_none(), "it would lose their commit");
+        push_with_lease(&repo, "x", &stale).expect_err("fetching does not refresh an old lease");
+
+        // An upstream with another name, such as the branch it was cut from, is never replaced.
+        run(&repo, &["branch", "-q", "--set-upstream-to=origin/main", "x"]).unwrap();
+        assert!(replaceable_upstream(&repo, "x").is_none());
+        let _ = fs::remove_dir_all(&ws);
     }
 
     fn stashes_is_empty(repo: &Path) -> bool {

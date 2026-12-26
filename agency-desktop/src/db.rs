@@ -362,7 +362,7 @@ const TICKET_SELECT: &str = "
 
 impl Db {
     pub fn file() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("agency-desktop").join("agency.db"))
+        crate::store::data_dir().map(|d| d.join("agency.db"))
     }
 
     pub fn open() -> Result<Self> {

@@ -15,6 +15,7 @@ mod ticket_panel;
 mod widgets;
 mod worktree;
 mod worktree_graph;
+mod worktree_ops;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -24,6 +25,7 @@ fn main() -> eframe::Result<()> {
             .with_app_id("agency-desktop")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([900.0, 560.0]),
+        persistence_path: store::data_dir_override().map(|d| d.join("app.ron")),
         ..Default::default()
     };
     eframe::run_native(
